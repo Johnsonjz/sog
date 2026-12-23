@@ -1,35 +1,47 @@
 # AGENTS.md
 
-The agent-facing migration guide for this repository is the **README (the
-GitHub homepage)** — see its section
-[**"Port SOG into your framework (for agents)"**](README.md#port-sog-into-your-framework-for-agents).
-It has the port scope table, the four coupling points, the `sog.v2` deployment
-protocols, how to drive an agent, and the non-obvious traps.
+Agent-facing guide for porting **SOG 2.0** long-range electrostatics onto any
+MLIP framework (MACE, NequIP, SevenNet, DPA, etc.).
 
 | Need | Go to |
 |---|---|
-| Port scope, coupling points, protocols, traps | [`README.md`](README.md) |
-| The numbered specifications (01–11) | [`docs/README.md`](docs/README.md) |
-| In-graph `sogkspace` op: build (MPI!), self-energy, grid, `box_tol` | [`docs/09`](docs/09-in-graph-kspace.md) |
-| A runnable MACE migration | [`example/mace/`](example/mace/) |
-| Numerical acceptance criteria | [`docs/08-validation.md`](docs/08-validation.md) |
+| Quick overview, coupling points, non-obvious traps | [`README.md`](README.md) |
+| Numbered specs (01–05) | [`docs/README.md`](docs/README.md) |
+| Real-space kernel & grid spacing law | [`docs/01-physics-and-kernel.md`](docs/01-physics-and-kernel.md) |
+| Training integration (`Sog`, `build_sog`, `lr_energy`) | [`docs/02-training-guide.md`](docs/02-training-guide.md) |
+| In-graph CUDA op (`sogkspace::latent_charge_sum`) & AOTI export | [`docs/03-op-and-deployment.md`](docs/03-op-and-deployment.md) |
+| Numerical acceptance criteria | [`docs/04-validation.md`](docs/04-validation.md) |
+| Runnable MACE migration | [`example/mace/`](example/mace/) |
 
 ## Must know (easily missed)
 
-- **Self-energy is closed-form.**  `E_self = ½·Σq²·g(0)`, with
-  `g(0) = Σ_m amp_m (2π bw²_m)^(-3/2)` (`amp` internal, `bw²` squared).  It is
-  exactly `∝ q²` (volume-extensive) and has **zero** self virial — never use a
-  mesh sum `Σ_k K/V` (not extensive; injects spurious shear).  Applies to the
-  training solvers (`Gaussian`/`Sog`, CubeS₂/QuadS via `sog.module._self`), the
-  in-graph op, and `lmp/sog.cpp` alike.
-- **The in-graph `op/` requires MPI.**  Configure with `-DSOG_WITH_MPI=ON` and
-  an MPI whose `MPI_Comm` is a pointer (OpenMPI / Intel MPI); MPICH's `int`
-  handle fails the vendored `set_comm` cast.  Both builds link `${CMAKE_DL_LIBS}`
-  for the NCCL `dlopen` in `sog_gpu.cu`.
-- `amp` is the **internal** amplitude and `bandwidth` is **bw²**; the response
-  seed is `Σ v·q` **not** `½ Σ v·q`, divided by the owned node count; the virial
-  order is `(xx,yy,zz,xy,xz,yz)` (DeepMD maps `{0,4,8,1,2,5}`).
-
-Full list: the README's "Non-obvious facts".  Symptom → cause:
-[`docs/10`](docs/10-export-and-artifacts.md).  This repository mirrors
-`deepmd-kit-LR` at the pin in [`lmp/SYNC_NOTE.md`](lmp/SYNC_NOTE.md).
+1. **Real-space kernel is the sole contract in 2.0.**
+   `SOGKernel` defines $K(r) = \sum_m a_m e^{-r^2/(2\sigma_m^2)}$ via
+   `(amplitude, log_width)` in real space (Å⁻¹ and $\ln\text{Å}$), so
+   $K(0) = \sum_m a_m$ and $\hat{K}(k) = \sum_m a_m (2\pi)^{3/2}\sigma_m^3 e^{-\frac{1}{2}\sigma_m^2 k^2}$.
+   Never mix k-space amplitudes with real-space formulas.
+2. **Single-hop cutoff rule — never multiply by `nlayers`.**
+   Default ladder: `SOGKernel.from_rcut(r_cut)` sets
+   $\sigma_0 = r_{\text{cut}} / 2.75200265$ (`RCUT_TO_SIGMA`), $b = 1.629767$,
+   $M = 7$. Scaling $\sigma_0$ with message-passing depth makes Gaussians wider
+   than typical periodic cells so only the dropped $k=0$ mode survives.
+3. **One unified inference op: `sogkspace::latent_charge_sum`.**
+   Handles both **non-periodic** (`box=None`, tiled $O(N)$ CUDA `direct_sum`)
+   and **periodic** (`bspline` / `midtown` CubeS₂ / `quads`, `ad` / `ik` force,
+   orthorhombic + triclinic, NPT CUDA Graph Replay, multi-rank MPI/NCCL z-slab).
+4. **Fused 1F+1B response seed needs no manual neutralize VJP or `1/n_owned`.**
+   `latent_charge_sum` applies the total-charge constraint internally and
+   returns `charge_gradient = dE_lr/dq_raw` with the exact constraint Jacobian
+   folded in. Seed the single backward with
+   `seed = LongRangeSolver.fused_seed(sol, q_raw)` (i.e. `sum(charge_gradient * q_raw)` —
+   **never** `0.5 * sum(...)`).
+5. **Grid spacing has one source of truth: `sog.v2.grid_rule.spacing()`.**
+   Never duplicate error-law constants in C++. `metric="energy"` (default)
+   gives one grid shared by `ad` and `ik`; pass `metric="force"` when a
+   force-relative bound is required.
+6. **NPT CUDA Graph Replay requires a pinned CPU `box` tensor**
+   (`box.pin_memory()`, shape `(F, 9)`, float64) and one eager warmup call per
+   mesh size before capture.
+7. **Branch policy:** `main` / `2.0.0` carries only the clean 2.0 codebase.
+   Legacy 1.x k-space APIs and Mode A LAMMPS `kspace_style sog` + `fix sog/response`
+   live on branch `1.0.0`.

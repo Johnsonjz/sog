@@ -1,96 +1,70 @@
-"""The pure-PyTorch reference kernel: analytic derivatives and traceability."""
-
-import math
+"""Pure-PyTorch TraceableLongRangeSolver: analytic derivatives and make_fx."""
 
 import pytest
 import torch
 
-from sog.v2.exportable import ReferenceKSpace, TraceableSogKernel
+from sog import Sog
+from sog.v2 import TraceableLongRangeSolver
 
-from _helpers import delta_for, make_kernel, make_system
+from _helpers import make_kernel, make_system
 
 pytestmark = pytest.mark.v2
 
 
-def _kernel(n=40, L=12.0, seed=0):
-    k = make_kernel()
-    delta = delta_for(k)
-    nk = int(math.ceil(L / delta)) + 1
-    return TraceableSogKernel.from_kernel(k, n_dl=delta, nk=nk)
-
-
-def test_analytic_solution_matches_autograd():
-    torch.manual_seed(0)
-    q, pos, box = make_system(n=40, L=12.0, seed=0)
-    L = 12.0
+@pytest.mark.parametrize("triclinic", [False, True])
+def test_periodic_analytic_matches_training_autograd(triclinic):
+    k = make_kernel(r_cut=6.0, n_gaussian=5)
+    q, pos, box = make_system(n=24, L=11.0, seed=1, channels=2, neutral=False, triclinic=triclinic)
     cell = box.reshape(1, 3, 3)
-    tk = _kernel()
 
-    v, f_dir, vir6 = tk.solution(q, pos, cell)
-    v, f_dir, vir6 = v[0], f_dir[0], vir6[0]
+    solver = TraceableLongRangeSolver.from_kernel(k, box_size_max=13.0, channel=0)
+    ae, dq, force, av, vir = solver.solve(pos, q, box=box, detach=True)
 
+    # Compare against training Sog autograd (exact same physics + constraint)
+    sog = Sog(kernel=k, mode="direct", kspace_tolerance=1e-8, charge_neutral=True, constrained_channel=0)
+    r1 = pos.clone().requires_grad_(True)
+    c1 = cell.clone().requires_grad_(True)
     q1 = q.clone().requires_grad_(True)
-    e = tk.energy(q1, pos, cell).sum()
-    (gq,) = torch.autograd.grad(e, q1)
-    p1 = pos.clone().requires_grad_(True)
-    e2 = tk.energy(q, p1, cell).sum()
-    (gp,) = torch.autograd.grad(e2, p1)
-    s = (pos / L).clone().requires_grad_(True)
-    h = (torch.eye(3, dtype=torch.float64) * L).unsqueeze(0).requires_grad_(True)
-    e3 = tk.energy(q, s @ h[0], h).sum()
-    (gh,) = torch.autograd.grad(e3, h)
-    w = -(gh[0] @ h[0].transpose(0, 1))
-    vir_ref = torch.stack([w[0, 0], w[1, 1], w[2, 2], w[0, 1], w[0, 2], w[1, 2]])
+    out = sog(positions=r1, cell=c1, latent_charges=q1, compute_force=True, compute_virial=True)
+    (gq_ref,) = torch.autograd.grad(out["E_lr"].sum(), q1)
 
-    assert torch.allclose(v, gq, atol=1e-10, rtol=0), f"v diff {(v-gq).abs().max()}"
-    assert torch.allclose(f_dir, -gp, atol=1e-10, rtol=0), f"F diff {(f_dir+gp).abs().max()}"
-    assert torch.allclose(vir6, vir_ref, atol=1e-10, rtol=0), f"vir6 diff {(vir6-vir_ref).abs().max()}"
+    assert torch.allclose(ae.sum(), out["E_lr"].sum(), atol=1e-9, rtol=1e-9)
+    assert torch.allclose(dq, gq_ref, atol=1e-9, rtol=1e-9)
+    assert torch.allclose(force, out["forces"], atol=1e-9, rtol=1e-9)
+    assert torch.allclose(vir.reshape(3, 3), out["virial"][0], atol=1e-8, rtol=1e-8)
+    assert torch.allclose(av.sum(dim=0, keepdim=True), vir, atol=1e-10, rtol=1e-10)
 
 
-def test_energy_equals_half_sum_vq():
-    q, pos, box = make_system(n=64, L=12.0, seed=1)
-    cell = box.reshape(1, 3, 3)
-    tk = _kernel()
-    e = tk.energy(q, pos, cell).sum()
-    v, _f, _vir = tk.solution(q, pos, cell)
-    e_identity = 0.5 * (v.reshape(-1) * q).sum()
-    assert abs(e.item() - e_identity.item()) <= 1e-10 * max(abs(e.item()), 1.0)
+def test_nonperiodic_analytic_matches_training_autograd():
+    k = make_kernel(r_cut=6.0, n_gaussian=5)
+    q, pos, _ = make_system(n=20, L=10.0, seed=2, channels=2, neutral=False)
+
+    solver = TraceableLongRangeSolver.from_kernel(k, nk=4, channel=0)
+    ae, dq, force, av, vir = solver.solve(pos, q, box=None, detach=True)
+
+    sog = Sog(kernel=k, charge_neutral=True, constrained_channel=0)
+    r1 = pos.clone().requires_grad_(True)
+    q1 = q.clone().requires_grad_(True)
+    out = sog(positions=r1, cell=None, latent_charges=q1, compute_force=True, compute_virial=True)
+    (gq_ref,) = torch.autograd.grad(out["E_lr"].sum(), q1)
+
+    assert torch.allclose(ae.sum(), out["E_lr"].sum(), atol=1e-10, rtol=1e-10)
+    assert torch.allclose(dq, gq_ref, atol=1e-10, rtol=1e-10)
+    assert torch.allclose(force, out["forces"], atol=1e-10, rtol=1e-10)
+    assert torch.allclose(vir.reshape(3, 3), out["virial"][0], atol=1e-10, rtol=1e-10)
 
 
-def test_frames_are_independent():
-    tk = _kernel()
-    q1, p1, box = make_system(n=32, L=12.0, seed=2)
-    q2, p2, _ = make_system(n=32, L=12.0, seed=3)
-    cell = box.reshape(1, 3, 3).repeat(2, 1, 1)
-    e_batch = tk.energy(torch.stack([q1, q2]), torch.stack([p1, p2]), cell)
-    e1 = tk.energy(q1, p1, cell[:1])
-    e2 = tk.energy(q2, p2, cell[:1])
-    assert torch.allclose(e_batch, torch.stack([e1[0], e2[0]]), atol=1e-12, rtol=0)
-
-
-def test_make_fx_traceable():
+def test_make_fx_traceable_periodic_and_nonperiodic():
     from torch.fx.experimental.proxy_tensor import make_fx
 
-    tk = _kernel()
-    q, pos, box = make_system(n=16, L=12.0, seed=4)
-    cell = box.reshape(1, 3, 3)
-    traced = make_fx(lambda qq, pp, cc: tk.energy(qq, pp, cc), tracing_mode="symbolic")(
-        q.unsqueeze(0), pos.unsqueeze(0), cell
-    )
+    k = make_kernel(r_cut=6.0, n_gaussian=4)
+    solver = TraceableLongRangeSolver.from_kernel(k, box_size_max=12.0, channel=0)
+    q, pos, box = make_system(n=12, L=10.0, seed=3)
+
+    traced_per = make_fx(lambda r, qq, b: solver.solve(r, qq, box=b), tracing_mode="symbolic")(pos, q, box)
+    traced_non = make_fx(lambda r, qq: solver.solve(r, qq, box=None), tracing_mode="symbolic")(pos, q)
     with torch.no_grad():
-        e_traced = traced(q.unsqueeze(0), pos.unsqueeze(0), cell)
-        e_eager = tk.energy(q, pos, cell)
-    assert torch.allclose(e_traced, e_eager, atol=1e-10, rtol=0)
-
-
-def test_reference_solution_is_detached():
-    k = make_kernel()
-    from sog.v2.exportable import TraceableSogKernel as TK
-
-    delta = delta_for(k)
-    tk = TK.from_kernel(k, n_dl=delta, nk=32)
-    ref = ReferenceKSpace(tk)
-    q, pos, box = make_system(n=32, L=12.0, seed=5)
-    q = q.clone().requires_grad_(True)
-    v, f, vir = ref.solve(q, pos, box)
-    assert v.grad_fn is None and f.grad_fn is None and vir.grad_fn is None
+        for a, b in zip(traced_per(pos, q, box), solver.solve(pos, q, box=box)):
+            assert torch.allclose(a, b, atol=1e-10)
+        for a, b in zip(traced_non(pos, q), solver.solve(pos, q, box=None)):
+            assert torch.allclose(a, b, atol=1e-10)

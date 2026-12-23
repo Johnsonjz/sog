@@ -1,8 +1,4 @@
-"""Shared value types for :mod:`sog.v2`.
-
-Deliberately dependency-free (only ``torch``) so every v2 module can import it
-without creating cycles.
-"""
+"""Shared value types and virial helpers for :mod:`sog.v2`."""
 
 from __future__ import annotations
 
@@ -12,40 +8,65 @@ import torch
 
 
 @dataclass
-class SogSolution:
-    """One long-range solve.
+class LatentChargeSolution:
+    """Result of one ``sogkspace::latent_charge_sum`` (or reference) solve.
 
-    ``E_k = 1/2 * sum_i v_i * qn_i`` exactly, because the mesh operator is
-    symmetric (see the algorithm design doc, section 2.2).  ``v`` and ``qn``
-    are detached values coming out of the solver; the *charge-response*
-    gradient is recovered by seeding a single backward with ``sum(v*qn)``.
+    All outputs are detached values (the op carries no autograd).
+    To recover the conservative charge-response force and virial in a single
+    backward pass, add ``(sol.charge_gradient.to(q_raw.dtype) * q_raw).sum()``
+    to the short-range energy seed before calling ``autograd.grad``.
     """
 
-    qn: torch.Tensor       # neutralized charges, [N] or [N, nch]
-    v: torch.Tensor        # dE_k/dqn, [N]
-    F_dir: torch.Tensor    # -dE_k/dr at fixed q, [N, 3]
-    vir6: torch.Tensor     # (xx, yy, zz, xy, xz, yz), LAMMPS order
+    atom_energy: torch.Tensor      # (N, 1) float64, eV
+    charge_gradient: torch.Tensor  # (N, C) dE/dq_raw (includes constraint VJP)
+    force: torch.Tensor            # (N, 3) fixed-charge force -dE/dr|_q, eV/A
+    atom_virial: torch.Tensor      # (N, 9) row-major per-atom virial, eV
+    virial: torch.Tensor           # (F, 9) row-major per-frame virial, eV
 
     def energy(self) -> torch.Tensor:
-        """``E_k`` as a scalar tensor (exact quadratic-form identity)."""
-        return 0.5 * (self.v.reshape(-1) * self.qn.reshape(-1)).sum()
+        """Total long-range energy scalar (sum of ``atom_energy``)."""
+        return self.atom_energy.sum()
 
 
-def vir6_to_deepmd(vir6: torch.Tensor) -> torch.Tensor:
-    """(xx,yy,zz,xy,xz,yz) -> deepmd row-major symmetric 3x3, shape ``(1, 9)``."""
-    m = vir6.reshape(-1)
-    return torch.stack([m[0], m[3], m[4], m[3], m[1], m[5], m[4], m[5], m[2]]).reshape(1, 9)
+def vir9_to_3x3(vir9: torch.Tensor) -> torch.Tensor:
+    """Row-major ``(..., 9)`` virial -> ``(..., 3, 3)``."""
+    return vir9.reshape(*vir9.shape[:-1], 3, 3)
 
 
-def vir6_to_lammps6(vir6: torch.Tensor) -> torch.Tensor:
-    """Return the LAMMPS 6-vector order (the op already uses it)."""
-    return vir6.reshape(-1)[:6]
+def vir9_to_lammps6(vir9: torch.Tensor) -> torch.Tensor:
+    """Row-major ``(..., 9)`` virial -> LAMMPS 6-order ``(xx, yy, zz, xy, xz, yz)``."""
+    v = vir9.reshape(*vir9.shape[:-1], 9)
+    return torch.stack(
+        [
+            v[..., 0],
+            v[..., 4],
+            v[..., 8],
+            0.5 * (v[..., 1] + v[..., 3]),
+            0.5 * (v[..., 2] + v[..., 6]),
+            0.5 * (v[..., 5] + v[..., 7]),
+        ],
+        dim=-1,
+    )
 
 
 def vir6_to_3x3(vir6: torch.Tensor) -> torch.Tensor:
-    """(xx,yy,zz,xy,xz,yz) -> symmetric 3x3 tensor."""
+    """LAMMPS ``(xx, yy, zz, xy, xz, yz)`` -> symmetric ``(3, 3)`` tensor."""
     m = vir6.reshape(-1)
     row0 = torch.stack([m[0], m[3], m[4]])
     row1 = torch.stack([m[3], m[1], m[5]])
     row2 = torch.stack([m[4], m[5], m[2]])
     return torch.stack([row0, row1, row2])
+
+
+def vir6_to_9(vir6: torch.Tensor) -> torch.Tensor:
+    """LAMMPS ``(xx, yy, zz, xy, xz, yz)`` -> row-major ``(1, 9)``."""
+    return vir6_to_3x3(vir6).reshape(1, 9)
+
+
+__all__ = [
+    "LatentChargeSolution",
+    "vir9_to_3x3",
+    "vir9_to_lammps6",
+    "vir6_to_3x3",
+    "vir6_to_9",
+]

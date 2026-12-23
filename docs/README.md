@@ -1,31 +1,11 @@
-# SOG integration guide
-
-The porting procedure, the four coupling points, the deployment protocols and
-the traps an agent must know all live on the **repo homepage
-([`../README.md`](../README.md))**.  This directory holds the numbered
-specifications that page points to.
-
-## Pages
+# SOG 2.0 Documentation
 
 | Page | Covers |
 |---|---|
-| [01-overview](01-overview.md) | physics + data flow — read this first |
-| [02-python-api](02-python-api.md) | `Sog` / `SogKernel` API, kernel modes, batch/charge validation |
-| [03-training-adapter](03-training-adapter.md) | training port: `E_lr` in the loss, the external-k-space seed |
-| [04-parameter-export](04-parameter-export.md) | kernel parameters → LAMMPS input / `.pt2` |
-| [05-lammps-plugin](05-lammps-plugin.md) | `kspace_style sog`, `fix sog/response`, keyword reference |
-| [06-cpp-porting](06-cpp-porting.md) | the two C++ contracts (`SogChargeSource` / `SogChargeResponse`) |
-| [07-pipeline](07-pipeline.md) | end-to-end: train → freeze → MD |
-| [08-validation](08-validation.md) | **numerical acceptance** — the parity numbers a correct port reproduces |
-| [09-in-graph-kspace](09-in-graph-kspace.md) | the `sogkspace` op, grid sizing, `box_tol`, share semantics |
-| [10-export-and-artifacts](10-export-and-artifacts.md) | Mode A vs Mode B, protocols, 12/20-input ABIs, AOTI, metadata |
-| [11-lr-sync](11-lr-sync.md) | mirror of `deepmd-kit-LR`: vendored / patched / deferred |
+| [01-physics-and-kernel](01-physics-and-kernel.md) | Real-space `SOGKernel` / `LESKernel`, single-hop ladder, closed-form self-energy, `grid_rule` |
+| [02-training-guide](02-training-guide.md) | Training integration (`Sog`, `build_sog`, `lr_energy`), periodic & non-periodic modes, constraints |
+| [03-op-and-deployment](03-op-and-deployment.md) | `sogkspace::latent_charge_sum`, 1F+1B `fused_seed`, triclinic, NPT CUDA Graph Replay, AOTI `.pt2` |
+| [04-validation](04-validation.md) | Numerical acceptance tests (finite difference, real-space ↔ periodic limit, op ↔ reference, NPT replay) |
+| [05-upstream-sync](05-upstream-sync.md) | Syncing `op/` and `grid_rule.py` from `deepmd-kit-sog` |
 
-## Reading paths
-
-- **Training only**: 01 → 02 → 03 → 04
-- **MD only**: 04 → 05 → 06 (the last only if your charges are latent)
-- **Deployment (PyTorch 2.x)**: 09 → 10 → 11, then `test/v2/`
-- **Full port**: 01 → 02 → 03 → 04 → 05 → 06 → 07, proved with 08
-
-A runnable MACE migration lives in [`../example/mace/`](../example/mace/).
+Runnable reference port: [`../example/mace/`](../example/mace/).

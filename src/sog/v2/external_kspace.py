@@ -1,302 +1,249 @@
-"""Framework-neutral long-range algebra for the deployment (inference/export) path.
+"""Framework-neutral long-range solver & 1F+1B response algebra for ``sog.v2``.
 
-This module turns a trained kernel + latent charges into the three linear
-quantities the 1F+1B composition needs:
+Wraps ``sogkspace::latent_charge_sum`` (CUDA op) and
+:class:`sog.v2.exportable.TraceableLongRangeSolver` (pure-PyTorch fallback)
+behind a single interface driven exclusively by the real-space kernel
+(:class:`sog.v2.kernel.SOGKernel` / :class:`sog.v2.kernel.LESKernel`).
 
-* ``v = dE_k/dq`` (per-atom potential),
-* ``F_dir = -dE_k/dr`` at fixed charges,
-* the complete box-strain virial ``vir6`` in LAMMPS order
-  ``(xx, yy, zz, xy, xz, yz)``,
+Key simplification over v1
+--------------------------
+``sogkspace::latent_charge_sum`` applies the total-charge constraint *inside*
+the op and returns ``charge_gradient = dE_lr / dq_raw`` with the exact
+constraint VJP already folded in.  Therefore the 1F+1B fused backward seed is
+simply::
 
-plus the fused seed ``sum(v * qn) / n_owned`` whose backward produces the
-charge-response force.  Two backends are available:
+    seed = solver.fused_seed(sol, q_raw)   # == (sol.charge_gradient * q_raw).sum()
 
-* ``"op"`` — the CUDA ``sogkspace::solve_auto`` custom op (deployment path);
-* ``"reference"`` — the pure-PyTorch static-grid direct sum in
-  :mod:`sog.v2.exportable` (CPU, exportable, slower);
-* ``"auto"`` — op when CUDA + the library are available, else reference.
-
-The share semantics follow the deployed chain: ``E_k``/seed are this rank's
-share, ``F_dir`` is per local node, and ``vir6`` is the global value divided
-by the rank count (the op does the division).
+No separate ``neutralize`` / ``qmean`` op, no manual ``1/n_owned`` scaling, and
+identical code for neutral or charged, single-channel or multi-channel,
+periodic or non-periodic, single-rank or multi-rank runs.
 """
 
 from __future__ import annotations
 
-import math
 from dataclasses import dataclass
 from typing import Optional
 
 import torch
 
-from sog.kernel import E2_PER_ANGSTROM_TO_EV, SogKernel
-
-from . import kspace_op
-from .types import SogSolution, vir6_to_deepmd, vir6_to_lammps6
-
-__all__ = [
-    "KSpaceSettings",
-    "ExternalKSpace",
-    "SogSolution",
-    "vir6_to_deepmd",
-    "vir6_to_lammps6",
-]
+from . import grid_rule, kspace_op
+from .exportable import TraceableLongRangeSolver
+from .kernel import COULOMB_CONSTANT, BaseInteractionKernel
+from .types import LatentChargeSolution, vir9_to_3x3
 
 
 @dataclass(frozen=True)
-class KSpaceSettings:
-    """Solver settings forwarded to the op / reference backend."""
+class SolverSettings:
+    """Configuration for :class:`LongRangeSolver`."""
 
-    spline: int = 4
-    phi_accuracy: float = 1e-4
-    box_tol: float = 1e-3
-    qscale: float = E2_PER_ANGSTROM_TO_EV
-    self_coeff: float = 0.0
-    remove_self: bool = True
-    #: Real-space cutoff used for grid sizing; defaults to ``SogKernel.r_cut``.
-    rcut: Optional[float] = None
-    #: Direct k-sum cutoff for the reference backend (Angstrom); derived from
-    #: the phi_max rule when omitted.
-    n_dl: Optional[float] = None
+    mesh_backend: str = "midtown"       # "midtown" (CubeS2), "bspline" (SPME), "quads"
+    force_mode: str = "ad"              # "ad" (exact mesh gradient) or "ik" (Fourier diff)
+    order: int = 6                      # 4 or 6 for midtown/quads; 2..12 for bspline
+    accuracy: float = grid_rule.DEFAULT_ACCURACY
+    accuracy_metric: str = "energy"     # "energy" (default) or "force"
+    spacing: Optional[float] = None     # explicit mesh spacing (A); overrides accuracy when set
+    channel: int = 0                    # constrained channel index, or -1 for unconstrained
+    prefactor: float = COULOMB_CONSTANT
+    kspace_tolerance: float = 1e-8
 
 
-def neutralize_reference(q: torch.Tensor, n_local=None) -> torch.Tensor:
-    """Pure-PyTorch gauge projection (traceable, exact autograd).
-
-    ``qn = owned * (q - mean_owned(q))`` with ghost rows zeroed.  This is the
-    reference for the op's ``neutralize`` and the export-safe fallback.
-    """
-    n = q.shape[0]
-    if n_local is None:
-        nl = torch.tensor(float(n), dtype=q.dtype, device=q.device)
-    elif torch.is_tensor(n_local):
-        nl = n_local.to(dtype=q.dtype, device=q.device).reshape(-1)[0]
-    else:
-        nl = torch.tensor(float(n_local), dtype=q.dtype, device=q.device)
-    shape = (-1,) + (1,) * (q.dim() - 1)
-    owned = (torch.arange(n, device=q.device) < nl).to(q.dtype).reshape(shape)
-    mean = (q * owned).sum(0) / nl
-    return (q - mean) * owned
-
-
-class ExternalKSpace:
-    """One charge set -> ``(vn, v, F_dir, vir6)`` through op or reference."""
+class LongRangeSolver:
+    """Unified periodic & non-periodic long-range solver for deployment (Mode B 1F+1B)."""
 
     def __init__(
         self,
-        kernel: SogKernel,
+        kernel: BaseInteractionKernel,
         *,
-        settings: Optional[KSpaceSettings] = None,
-        handle: int = 1,
+        settings: Optional[SolverSettings] = None,
         backend: str = "auto",
-        nk: int = 32,
-        reference=None,
+        reference: Optional[TraceableLongRangeSolver] = None,
+        nk: int = 16,
     ) -> None:
+        if not isinstance(kernel, BaseInteractionKernel):
+            raise TypeError(
+                "sog.v2.LongRangeSolver requires a real-space BaseInteractionKernel "
+                f"(SOGKernel or LESKernel), got {type(kernel).__name__}"
+            )
         if backend not in ("auto", "op", "reference"):
-            raise ValueError("backend must be 'auto', 'op' or 'reference'")
+            raise ValueError("backend must be 'auto', 'op', or 'reference'")
         self.kernel = kernel
-        self.settings = settings or KSpaceSettings()
-        self.handle = int(handle)
+        self.settings = settings or SolverSettings()
         self.backend = backend
-        self.nk = int(nk)
-        # A pre-built ``ReferenceKSpace`` (fixed grid) is REQUIRED for export:
-        # the lazy builder below sizes the grid from the runtime box, which is
-        # a host sync and therefore not traceable.
         self._ref = reference
-        self._ref_nk = None if reference is None else -1
+        self._nk = int(nk)
 
-    # ── configuration ────────────────────────────────────────────────────
-
-    @property
-    def rcut(self) -> float:
-        if self.settings.rcut is not None:
-            return float(self.settings.rcut)
-        if self.kernel.r_cut is not None:
-            return float(self.kernel.r_cut)
-        raise ValueError(
-            "KSpaceSettings.rcut (or SogKernel.r_cut) is required for the "
-            "periodic solve; pass the real-space cutoff the charges were "
-            "trained with"
+    def mesh_spacing(self) -> float:
+        """Resolved mesh spacing (Å) from :mod:`sog.v2.grid_rule`."""
+        if self.settings.spacing is not None:
+            return float(self.settings.spacing)
+        return grid_rule.spacing(
+            self.settings.mesh_backend,
+            self.settings.order,
+            self.kernel.sigma_min(),
+            self.kernel.kspace_cutoff(self.settings.kspace_tolerance),
+            accuracy=self.settings.accuracy,
+            force_mode=self.settings.force_mode,
+            metric=self.settings.accuracy_metric,
         )
 
-    def _amp_bw(self, dtype, device):
-        amp = self.kernel.amp_internal().detach().to(dtype=dtype, device=device)
-        bw2 = self.kernel.bandwidth_sq().detach().to(dtype=dtype, device=device)
-        return amp.reshape(-1), bw2.reshape(-1)
-
-    def _use_op(self, positions: torch.Tensor) -> bool:
+    def _use_op(self, coord: torch.Tensor) -> bool:
         if self.backend == "reference":
             return False
         if self.backend == "op":
             kspace_op.require_op()
             return True
-        return positions.is_cuda and kspace_op.load_op_library()
+        return coord.is_cuda and kspace_op.load_op_library()
 
-    def _reference(self, box: torch.Tensor):
-        """Return the reference backend; lazily build it sized for ``box``."""
+    def _get_reference(self, box: Optional[torch.Tensor]) -> TraceableLongRangeSolver:
         if self._ref is not None:
             return self._ref
-        from .exportable import ReferenceKSpace, TraceableSogKernel
-
-        cell = box.reshape(3, 3) if box.shape in ((9,), (3, 3)) else box.reshape(3, 3)
-        Lmax = float(torch.abs(torch.diagonal(cell)).max())
-        n_dl = self.settings.n_dl
-        if n_dl is None:
-            n_dl = self._reference_n_dl()
-        want_nk = int(math.ceil(Lmax / float(n_dl))) + 1
-        if self._ref is None or want_nk > self._ref_nk:
-            tk = TraceableSogKernel(
-                self.kernel.amp_internal().detach().to(torch.float64),
-                self.kernel.bandwidth_sq().detach().to(torch.float64),
-                n_dl=float(n_dl),
-                nk=want_nk,
-                remove_self_interaction=bool(self.settings.remove_self),
-                norm_factor=float(self.settings.qscale),
-            )
-            self._ref = ReferenceKSpace(tk)
-            self._ref_nk = want_nk
+        box_max = None
+        if box is not None:
+            cells = box.reshape(-1, 3, 3).detach()
+            box_max = float(torch.linalg.norm(cells, dim=-1).max().item())
+        self._ref = TraceableLongRangeSolver.from_kernel(
+            self.kernel,
+            box_size_max=box_max,
+            nk=self._nk,
+            kspace_tolerance=self.settings.kspace_tolerance,
+            channel=self.settings.channel,
+            prefactor=self.settings.prefactor,
+        )
         return self._ref
 
-    def _reference_n_dl(self) -> float:
-        """Grid spacing from the phi_max rule (matches the op's sizing)."""
-        bw2 = self.kernel.bandwidth_sq().detach().to(torch.float64)
-        sigma_min = float(torch.sqrt(bw2.min()))
-        try:
-            from sog.tools.phi_max_rule import phi_max
+    def solve(
+        self,
+        coord: torch.Tensor,
+        charge: torch.Tensor,
+        box: Optional[torch.Tensor] = None,
+        *,
+        node_mask: Optional[torch.Tensor] = None,
+        n_node_per_frame: Optional[torch.Tensor] = None,
+        total_charge: Optional[torch.Tensor] = None,
+        communicator: Optional[torch.Tensor] = None,
+    ) -> LatentChargeSolution:
+        """Evaluate long-range energy, charge gradient, fixed-q force, and virial."""
+        if coord.dim() != 2 or coord.shape[1] != 3:
+            raise ValueError(f"coord must be (N, 3), got {tuple(coord.shape)}")
+        if charge.dim() == 1:
+            charge = charge.unsqueeze(1)
+        if charge.dim() != 2 or charge.shape[0] != coord.shape[0]:
+            raise ValueError(f"charge must be (N, C) matching coord, got {tuple(charge.shape)}")
 
-            delta = phi_max(sigma_min, self.rcut, int(self.settings.spline),
-                            float(self.settings.phi_accuracy)) * self.rcut
-            return float(delta)
-        except Exception:  # pragma: no cover - tools always ship with the package
-            return float(
-                math.pi * math.sqrt(2.0) * sigma_min
-                / math.sqrt(math.log(1.0 / self.settings.phi_accuracy))
+        n = coord.shape[0]
+        if node_mask is None:
+            node_mask = torch.ones(n, dtype=torch.bool, device=coord.device)
+        if n_node_per_frame is None:
+            n_node_per_frame = torch.tensor([n], dtype=torch.int64, device=coord.device)
+        nf = int(n_node_per_frame.numel())
+        if total_charge is None:
+            total_charge = torch.zeros(nf, dtype=torch.float64, device=coord.device)
+
+        if self._use_op(coord):
+            ae, dq, f, av, vir = kspace_op.latent_charge_sum(
+                coord,
+                charge,
+                node_mask,
+                n_node_per_frame,
+                total_charge,
+                self.kernel,
+                channel=self.settings.channel,
+                prefactor=self.settings.prefactor,
+                communicator=communicator,
+                box=box,
+                order=self.settings.order,
+                spacing=self.mesh_spacing() if box is not None else 1.0,
+                mesh_backend=self.settings.mesh_backend,
+                force_mode=self.settings.force_mode,
+                accuracy=self.settings.accuracy,
+                accuracy_metric=self.settings.accuracy_metric,
+            )
+            return LatentChargeSolution(
+                atom_energy=ae,
+                charge_gradient=dq,
+                force=f,
+                atom_virial=av,
+                virial=vir,
             )
 
-    # ── neutralization ───────────────────────────────────────────────────
-
-    def _neutralize(self, q: torch.Tensor, n_local, *, use_op: bool) -> torch.Tensor:
-        n = q.shape[0]
-        nl = (
-            torch.tensor(float(n), dtype=q.dtype, device=q.device)
-            if n_local is None
-            else (n_local.to(dtype=q.dtype, device=q.device).reshape(-1)[0]
-                  if torch.is_tensor(n_local)
-                  else torch.tensor(float(n_local), dtype=q.dtype, device=q.device))
+        if nf != 1:
+            raise NotImplementedError(
+                "TraceableLongRangeSolver reference currently handles single-frame calls; "
+                "use the CUDA op or kspace_op.latent_charge_sum_cpu_reference for multi-frame."
+            )
+        ref = self._get_reference(box)
+        ae, dq, f, av, vir = ref.solve(
+            coord.to(torch.float64),
+            charge.to(torch.float64),
+            box=box,
+            node_mask=node_mask,
+            total_charge=total_charge,
+            detach=True,
         )
-        if use_op:
-            kspace_op.register_neutralize_autograd()
-            return kspace_op.neutralize(q, nl)
-        return neutralize_reference(q, nl)
+        return LatentChargeSolution(
+            atom_energy=ae,
+            charge_gradient=dq.to(charge.dtype),
+            force=f.to(charge.dtype),
+            atom_virial=av.to(charge.dtype),
+            virial=vir.to(charge.dtype),
+        )
 
-    # ── public API ───────────────────────────────────────────────────────
+    @staticmethod
+    def fused_seed(sol: LatentChargeSolution, q_raw: torch.Tensor) -> torch.Tensor:
+        """Scalar seed ``sum(charge_gradient * q_raw)`` for 1F+1B response autograd.
 
-    def solve(self, q_raw: torch.Tensor, positions: torch.Tensor,
-              box: torch.Tensor, n_local=None) -> SogSolution:
-        """Neutralize and solve; returns a :class:`SogSolution`."""
-        q = q_raw
-        if q.dim() == 2 and q.shape[-1] == 1:
-            q = q.reshape(-1)
-        if q.dim() != 1:
-            raise ValueError(
-                "ExternalKSpace supports a single latent-charge channel "
-                f"(q must be 1-D), got {tuple(q.shape)}"
-            )
-        if positions.dim() != 2 or positions.shape[-1] != 3:
-            raise ValueError(f"positions must be (N,3), got {tuple(positions.shape)}")
-        use_op = self._use_op(positions)
-        q = q.to(device=positions.device, dtype=positions.dtype)
-        qn = self._neutralize(q, n_local, use_op=use_op)
-        if use_op:
-            amp, bw2 = self._amp_bw(positions.dtype, positions.device)
-            v, f_dir, vir6 = kspace_op.solve_auto(
-                qn,
-                positions,
-                box,
-                amp,
-                bw2,
-                rcut=self.rcut,
-                spline=int(self.settings.spline),
-                phi_accuracy=float(self.settings.phi_accuracy),
-                box_tol=float(self.settings.box_tol),
-                qscale=float(self.settings.qscale),
-                self_coeff=float(self.settings.self_coeff),
-                remove_self=bool(self.settings.remove_self),
-                handle=self.handle,
-            )
-        else:
-            v, f_dir, vir6 = self._reference(box).solve(qn, positions, box)
-        return SogSolution(qn=qn, v=v, F_dir=f_dir, vir6=vir6)
-
-    def fused_seed(self, sol: SogSolution, n_owned=None) -> torch.Tensor:
-        """``sum(v * qn) / n_owned`` — inject into the differentiated energy.
-
-        Do **not** multiply by ``1/2`` here: ``v`` is frozen, so ``1/2`` would
-        halve the physical charge-response force.  The reported energy uses
-        ``energy_from_solution`` (which does apply ``1/2``).
+        ``sol.charge_gradient`` is already detached and already includes the
+        exact Jacobian of the total-charge constraint, so differentiating
+        ``E_sr + fused_seed(sol, q_raw)`` gives exact ``F_sr + F_resp`` in one
+        backward pass.
         """
-        seed = (sol.v.reshape(-1) * sol.qn.reshape(-1)).sum()
-        if n_owned is None:
-            return seed / sol.qn.shape[0]
-        if torch.is_tensor(n_owned):
-            return seed / n_owned.to(seed.dtype).reshape(-1)[0]
-        return seed / float(n_owned)
+        q2 = q_raw.unsqueeze(1) if q_raw.dim() == 1 else q_raw
+        return (sol.charge_gradient.detach().to(q2.dtype) * q2).sum()
 
-    def energy_from_solution(self, sol: SogSolution) -> torch.Tensor:
-        """``E_k = 1/2 sum_i v_i qn_i`` (this rank's share)."""
-        return sol.energy()
-
-    def eager_efv(self, q_raw: torch.Tensor, positions: torch.Tensor,
-                  box: torch.Tensor, n_local=None,
-                  e_sr: Optional[torch.Tensor] = None) -> dict:
-        """Non-export reference composition (autograd; slow but exact).
-
-        ``positions`` must be the tensor the charge model was evaluated on
-        (i.e. ``q_raw`` must be connected to it in the autograd graph), and it
-        must require grad for a response force to exist.  The returned force
-        and virial are the **long-range contributions only**; the caller adds
-        its own short-range terms.  ``e_sr`` (if given) is only added to the
-        returned energy scalar.
-
-        Virial convention: the response term is ``F_resp (x) r`` — exact for
-        charge graphs whose box dependence enters only through the
-        coordinates (the standard pattern).  A graph that consumes the box
-        explicitly must differentiate its own box leaf; see the design notes
-        in ``docs/``.
-        """
-        sol = self.solve(q_raw, positions, box, n_local)
-        # Differentiate the FULL seed sum(v*q), not 0.5*sum(v*q): v is frozen,
-        # so the 1/2 belongs to the reported energy only (injecting 0.5*S would
-        # halve the physical response force).
-        seed = (sol.v.reshape(-1) * sol.qn.reshape(-1)).sum()
-        if positions.requires_grad:
-            (g,) = torch.autograd.grad(
-                seed, positions, retain_graph=False, allow_unused=True
-            )
-            f_resp = torch.zeros_like(positions) if g is None else -g
+    def eager_efv(
+        self,
+        coord: torch.Tensor,
+        q_raw: torch.Tensor,
+        box: Optional[torch.Tensor] = None,
+        *,
+        node_mask: Optional[torch.Tensor] = None,
+        total_charge: Optional[torch.Tensor] = None,
+        e_sr: Optional[torch.Tensor] = None,
+    ) -> dict:
+        """Eager autograd composition returning total LR (or SR+LR) energy, force, virial."""
+        sol = self.solve(
+            coord,
+            q_raw.detach(),
+            box=box,
+            node_mask=node_mask,
+            total_charge=total_charge,
+        )
+        seed = self.fused_seed(sol, q_raw)
+        if coord.requires_grad:
+            (g,) = torch.autograd.grad(seed, coord, retain_graph=False, allow_unused=True)
+            f_resp = torch.zeros_like(coord) if g is None else -g
         else:
-            f_resp = torch.zeros_like(positions)
-        w = _force_outer(f_resp, positions) + _vir6_to_3x3(sol.vir6)
-        energy_lr = 0.5 * seed
-        total = energy_lr if e_sr is None else e_sr + energy_lr
+            f_resp = torch.zeros_like(coord)
+        w_resp = f_resp.transpose(0, 1) @ coord.to(f_resp.dtype)
+        w_tot = w_resp + vir9_to_3x3(sol.virial[0].to(w_resp.dtype))
+        e_lr = sol.energy().to(coord.dtype)
+        total_e = e_lr if e_sr is None else (e_sr + e_lr)
         return {
-            "energy": total.detach(),
-            "force": (f_resp + sol.F_dir).detach(),
-            "virial": w.detach().reshape(1, 9),
+            "energy": total_e.detach(),
+            "force": (f_resp + sol.force.to(f_resp.dtype)).detach(),
+            "virial": w_tot.detach().reshape(1, 9),
             "solution": sol,
         }
 
 
-def _force_outer(force: torch.Tensor, positions: torch.Tensor) -> torch.Tensor:
-    """``F (x) r`` as a 3x3 tensor (response virial for box-free charge graphs)."""
-    return force.transpose(0, 1) @ positions
+# Clean alias matching earlier naming
+ExternalKSpace = LongRangeSolver
+KSpaceSettings = SolverSettings
 
-
-def _vir6_to_3x3(vir6: torch.Tensor) -> torch.Tensor:
-    m = vir6.reshape(-1)
-    eye = torch.zeros(3, 3, dtype=vir6.dtype, device=vir6.device)
-    eye[0, 0], eye[1, 1], eye[2, 2] = m[0], m[1], m[2]
-    eye[0, 1] = eye[1, 0] = m[3]
-    eye[0, 2] = eye[2, 0] = m[4]
-    eye[1, 2] = eye[2, 1] = m[5]
-    return eye
+__all__ = [
+    "SolverSettings",
+    "LongRangeSolver",
+    "KSpaceSettings",
+    "ExternalKSpace",
+    "LatentChargeSolution",
+]

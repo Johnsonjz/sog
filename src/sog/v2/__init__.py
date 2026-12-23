@@ -1,23 +1,22 @@
-"""``sog.v2`` — PyTorch 2.x deployment layer (isolated from legacy ``sog``).
+"""``sog.v2`` — PyTorch 2.x real-space kernel, grid rule, CUDA op, and export layer.
 
-This subpackage carries the *new* calling patterns (in-graph custom op,
-``torch.export`` / AOTInductor artifacts, exact neutralization VJP).  It is
-deliberately isolated:
+Isolated and lazy-loaded: importing ``sog.v2`` never initializes CUDA or loads
+``libsog_kspace_op.so``.
 
-* the legacy ``sog`` package never imports ``sog.v2``;
-* ``sog.v2`` imports only the kernel-parameter contract
-  (:class:`sog.kernel.SogKernel`) from the legacy package — never the legacy
-  solver (``sog.Gaussian`` / ``sog.Sog``);
-* importing ``sog.v2`` does not load CUDA or the op library.  The op is
-  loaded on first use (:func:`sog.v2.kspace_op.load_op_library`), and every
-  feature degrades to the pure-PyTorch reference backend when it is absent.
+Sole kernel contract
+--------------------
+:class:`SOGKernel` (real-space ``amplitude`` + ``log_width``) and
+:class:`LESKernel` (``log_alpha``) in :mod:`sog.v2.kernel`.
 
 Modules
 -------
-``kspace_op``       loader + typed wrappers + exact neutralization VJP
-``external_kspace`` ``E_k = 1/2 sum v q`` algebra, seed, share semantics
-``exportable``      trace-safe static-grid reference kernel (CPU fallback)
-``export``          ``torch.export`` / AOTI artifact helpers (two chains)
+``kernel``          Real-space SOGKernel / LESKernel + ``sog_default_ladder``
+``grid_rule``       Single-source-of-truth mesh spacing laws (AD / ik / energy)
+``kspace_op``       ``sogkspace::latent_charge_sum`` loader + CPU reference + Meta fake
+``external_kspace`` ``LongRangeSolver`` / ``SolverSettings`` + 1F+1B ``fused_seed``
+``exportable``      Trace-safe pure-PyTorch periodic & non-periodic reference solver
+``export``          ``make_fx`` / ``torch.export`` / AOTInductor ``.pt2`` helpers
+``types``           ``LatentChargeSolution`` and virial conversion helpers
 """
 
 from __future__ import annotations
@@ -25,22 +24,36 @@ from __future__ import annotations
 from typing import Any
 
 _LAZY = {
+    "kernel": ".kernel",
+    "grid_rule": ".grid_rule",
     "kspace_op": ".kspace_op",
     "external_kspace": ".external_kspace",
     "exportable": ".exportable",
     "export": ".export",
     "types": ".types",
-    "SogSolution": ".types",
-    "vir6_to_deepmd": ".types",
-    "vir6_to_lammps6": ".types",
+    "COULOMB_CONSTANT": ".kernel",
+    "RCUT_TO_SIGMA": ".kernel",
+    "SOG_DEFAULT_B": ".kernel",
+    "SOG_DEFAULT_M": ".kernel",
+    "SOG_DEFAULT_BASE_WIDTH": ".kernel",
+    "sog_default_ladder": ".kernel",
+    "BaseInteractionKernel": ".kernel",
+    "SOGKernel": ".kernel",
+    "LESKernel": ".kernel",
+    "LatentChargeSolution": ".types",
+    "vir9_to_3x3": ".types",
+    "vir9_to_lammps6": ".types",
+    "vir6_to_3x3": ".types",
+    "vir6_to_9": ".types",
+    "LongRangeSolver": ".external_kspace",
+    "SolverSettings": ".external_kspace",
     "ExternalKSpace": ".external_kspace",
     "KSpaceSettings": ".external_kspace",
-    "TraceableSogKernel": ".exportable",
-    "ReferenceKSpace": ".exportable",
+    "TraceableLongRangeSolver": ".exportable",
     "OpUnavailableError": ".kspace_op",
     "load_op_library": ".kspace_op",
     "op_available": ".kspace_op",
-    "register_neutralize_autograd": ".kspace_op",
+    "latent_charge_sum": ".kspace_op",
 }
 
 __all__ = list(_LAZY)

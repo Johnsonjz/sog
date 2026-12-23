@@ -1,34 +1,54 @@
-"""Loader and typed wrappers for the ``sogkspace::*`` PyTorch custom ops.
+"""Loader, CPU reference, Meta fake, and typed wrapper for ``sogkspace::latent_charge_sum``.
 
-The op library is built from ``op/`` (see ``op/CMakeLists.txt``) and provides:
+The operator library is built from ``op/`` (synced from ``deepmd-kit-sog``) and
+registers a single unified custom op::
 
-* ``sogkspace::solve_auto`` — in-graph CubeS₂ mesh solve:
-  ``(q, pos, box, amp, bandwidth, rcut, spline, phi_accuracy, box_tol,
-    qscale, self_coeff, remove_self) -> (v, F_dir, vir6)``;
-* ``sogkspace::neutralize`` — global owned-mean gauge projection (ghosts zeroed);
-* ``sogkspace::qmean`` — value-only owned-mean reduction used by the exact VJP;
-* ``sogkspace::setup`` / ``destroy`` / ``last_grid`` / ``set_comm``.
+    sogkspace::latent_charge_sum(
+        coord, charge, node_mask, n_node_per_frame, total_charge, box,
+        coefficient, communicator, kernel, channel, prefactor, order, spacing,
+        mesh_backend=0, force_mode=0
+    ) -> (atom_energy, charge_gradient, force, atom_virial, virial)
 
-Everything here is import-safe without CUDA or the op library: nothing is
-loaded until :func:`load_op_library` (or :class:`sog.v2.external_kspace.ExternalKSpace`
-with the op backend) is called.
+* Non-periodic frames (``box=None`` or all-zero rows): tiled O(N)-memory CUDA
+  direct pair sum (SOG & LES).
+* Periodic frames: B-spline SPME (``"bspline"``), CubeS2 midtown (``"midtown"``),
+  or QuadS separable (``"quads"``), with AD (``"ad"``) or Fourier ``"ik"`` force,
+  triclinic cells, Form A, 100% CUDA Graph Replay under variable-cell NPT, and
+  multi-rank MPI/NCCL z-slab distributed FFT.
+
+Importing this module never loads CUDA or the shared library.
 """
 
 from __future__ import annotations
 
+import math
 import os
+from functools import cache
 from pathlib import Path
 from typing import Optional
 
 import torch
 
+from . import grid_rule
+from .kernel import (
+    COULOMB_CONSTANT,
+    KERNEL_CODE_LES,
+    KERNEL_CODE_SOG,
+    BaseInteractionKernel,
+    LESKernel,
+    SOGKernel,
+)
+
 OP_NAMESPACE = "sogkspace"
 DEFAULT_LIB_ENV = "SOG_KS_OP_LIB"
+REQUIRED_OPS = ("latent_charge_sum",)
 
-#: The op names this module depends on.
-REQUIRED_OPS = ("solve_auto", "neutralize", "qmean")
+MAX_CHANNELS = 8
+MAX_GAUSSIANS = 32
+MAX_ORDER = 12
 
-_NEUTRALIZE_AUTGRAD_REGISTERED = False
+MESH_BACKEND_CODES = {"bspline": 0, "midtown": 1, "quads": 2}
+FORCE_MODE_CODES = {"ad": 0, "ik": 1}
 
 
 class OpUnavailableError(RuntimeError):
@@ -55,7 +75,6 @@ def _candidate_paths(explicit: Optional[Path]) -> list[Path]:
     if env:
         paths.append(Path(env))
     here = Path(__file__).resolve()
-    # src/sog/v2/kspace_op.py -> repo root
     root = here.parents[3]
     paths.extend(
         [
@@ -69,11 +88,6 @@ def _candidate_paths(explicit: Optional[Path]) -> list[Path]:
 
 
 def resolve_library(path=None) -> Optional[Path]:
-    """Return the first existing candidate, or ``None``.
-
-    Resolution order: explicit ``path`` -> ``$SOG_KS_OP_LIB`` -> packaged
-    ``sog/v2/_lib/`` -> in-repo build directories (``op/build``, ``build_op``).
-    """
     explicit = Path(path) if path is not None else None
     if explicit is not None and not explicit.is_file():
         raise OpUnavailableError(f"sogkspace op library not found at {explicit}")
@@ -84,227 +98,604 @@ def resolve_library(path=None) -> Optional[Path]:
 
 
 def load_op_library(path=None) -> bool:
-    """Load (idempotently) the ``sogkspace`` op library.
-
-    Returns ``True`` when the ops are available, ``False`` when no library
-    could be found.  A library that was found but fails to load raises
-    :class:`OpUnavailableError` (a broken library is never silently ignored).
-    """
+    """Load (idempotently) ``libsog_kspace_op.so`` and register fake/CPU impls."""
     if _op_loaded():
+        ensure_registered()
         return True
     lib = resolve_library(path)
     if lib is None:
         return False
     try:
         torch.ops.load_library(str(lib))
-    except Exception as exc:  # pragma: no cover - platform dependent
+    except Exception as exc:  # pragma: no cover
         raise OpUnavailableError(
             f"failed to load the sogkspace op library {lib}: {exc}"
         ) from exc
     if not _op_loaded():
         raise OpUnavailableError(
-            f"{lib} loaded but does not register the expected ops "
-            f"{OP_NAMESPACE}::{', '.join(REQUIRED_OPS)}"
+            f"{lib} loaded but does not register {OP_NAMESPACE}::latent_charge_sum"
         )
+    ensure_registered()
     return True
 
 
 def op_available() -> bool:
-    """True when the ``sogkspace`` ops are already registered in this process."""
     return _op_loaded()
 
 
 def require_op() -> None:
-    """Load the library or raise a precise :class:`OpUnavailableError`."""
     if not load_op_library():
         raise OpUnavailableError(
-            "the sogkspace op library was not found. Build it with "
-            "`cmake -S op -B build_op -DTORCH_DIR=<torch cmake dir>` and set "
-            f"${DEFAULT_LIB_ENV} to the resulting libsog_kspace_op.so, or use the "
-            "pure-PyTorch reference backend (sog.v2.external_kspace backend='reference')."
+            "the sogkspace op library was not found. Build it with:\n"
+            "  cmake -S op -B op/build -DTORCH_DIR=$(python3 -c "
+            "'import torch; print(torch.utils.cmake_prefix_path)')/Torch\n"
+            "  cmake --build op/build -j\n"
+            f"and set ${DEFAULT_LIB_ENV} if installed elsewhere, or use backend='reference'."
         )
 
 
-# ── validation helpers ───────────────────────────────────────────────────
+def kernel_eligible(kernel: BaseInteractionKernel) -> bool:
+    if isinstance(kernel, LESKernel):
+        return True
+    return isinstance(kernel, SOGKernel) and kernel.n_gaussian <= MAX_GAUSSIANS
 
 
-def _check_tensor(name: str, t: torch.Tensor, *, dtype=torch.float64) -> None:
-    if not torch.is_tensor(t):
-        raise TypeError(f"{name} must be a torch.Tensor, got {type(t)!r}")
-    if t.dtype != dtype:
-        raise TypeError(f"{name} must be {dtype}, got {t.dtype}")
+# ── pure-PyTorch CPU reference (matches op/long_range/ops.cc verbatim) ───
 
 
-def as_box9(box: torch.Tensor) -> torch.Tensor:
-    """Return the box as a ``(9,)`` row-major tensor, validating orthogonality."""
-    _check_tensor("box", box)
-    if box.shape == (3, 3):
-        box9 = box.reshape(9)
-    elif box.shape == (9,):
-        box9 = box
-    else:
-        raise ValueError(f"box must be (9,) or (3,3), got {tuple(box.shape)}")
-    off_diag = torch.stack([box9[1], box9[2], box9[3], box9[5], box9[6], box9[7]])
-    if bool((off_diag != 0).any()):
-        raise ValueError(
-            "sogkspace::solve_auto supports orthorhombic boxes only "
-            "(the deployed solver rejects tilted cells too)"
-        )
-    return box9
+def _frame_id_from_n_node(n_node_per_frame: torch.Tensor, n_total: int) -> torch.Tensor:
+    device = n_node_per_frame.device
+    nf = int(n_node_per_frame.numel())
+    if nf == 0 or n_total == 0:
+        return torch.zeros(n_total, dtype=torch.int64, device=device)
+    counts = n_node_per_frame.to(dtype=torch.int64)
+    ids = torch.repeat_interleave(
+        torch.arange(nf, dtype=torch.int64, device=device), counts
+    )
+    if ids.numel() < n_total:
+        pad = torch.zeros(n_total - ids.numel(), dtype=torch.int64, device=device)
+        ids = torch.cat((ids, pad), dim=0)
+    return ids[:n_total]
 
 
-def _check_q_pos(q: torch.Tensor, pos: torch.Tensor) -> torch.Tensor:
-    _check_tensor("q", q)
-    _check_tensor("pos", pos)
-    if q.dim() == 2 and q.shape[1] == 1:
-        q = q.reshape(-1)
-    if q.dim() != 1:
-        raise ValueError(f"q must be 1-D (or (N,1)), got {tuple(q.shape)}")
-    if pos.dim() != 2 or pos.shape[1] != 3:
-        raise ValueError(f"pos must be (N,3), got {tuple(pos.shape)}")
-    if pos.shape[0] != q.shape[0]:
-        raise ValueError(
-            f"pos has {pos.shape[0]} atoms but q has {q.shape[0]}"
-        )
-    return q
+def _charges_of_frames(
+    charge: torch.Tensor,
+    node_mask: torch.Tensor,
+    n_node_per_frame: torch.Tensor,
+    total_charge: torch.Tensor,
+    channel: int,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    n = charge.shape[0]
+    nf = n_node_per_frame.shape[0]
+    frame = _frame_id_from_n_node(n_node_per_frame, n_total=n)
+    real = torch.arange(n, dtype=torch.int64, device=charge.device) < torch.sum(
+        n_node_per_frame
+    )
+    weight = (node_mask & real).to(torch.float64)
+    q = charge.to(torch.float64) * weight[:, None]
+    count = weight.new_zeros(nf).index_add(0, frame, weight)
+    count = torch.clamp(count, min=1.0)
+    if channel >= 0:
+        total = weight.new_zeros(nf).index_add(0, frame, q[:, channel])
+        shift = (total - total_charge.to(torch.float64)) / count
+        q = q.clone()
+        q[:, channel] = q[:, channel] - shift[frame] * weight
+    return q, weight, frame, count
 
 
-def _n_local_tensor(n_local, n: int, *, dtype, device) -> torch.Tensor:
-    if n_local is None:
-        return torch.tensor(float(n), dtype=dtype, device=device)
-    if torch.is_tensor(n_local):
-        return n_local.to(dtype=dtype, device=device).reshape(-1)[0]
-    return torch.tensor(float(n_local), dtype=dtype, device=device)
+def _kernel_from_coefficient(coefficient: torch.Tensor, kernel: int) -> BaseInteractionKernel:
+    vals = coefficient.detach().to(device="cpu", dtype=torch.float64).reshape(-1)
+    if kernel == KERNEL_CODE_LES:
+        return LESKernel(alpha=float(vals[0].item()), trainable=False, dtype=torch.float64)
+    if kernel == KERNEL_CODE_SOG:
+        amp, rate = vals.reshape(2, -1)
+        width = torch.sqrt(0.5 / (math.log(2.0) * rate))
+        return SOGKernel(amplitude=amp, width=width, trainable=False, dtype=torch.float64)
+    raise ValueError(f"unknown kernel code {kernel}")
 
 
-# ── op wrappers ──────────────────────────────────────────────────────────
-
-
-def solve_auto(
+def _direct_reference(
+    coord: torch.Tensor,
     q: torch.Tensor,
-    pos: torch.Tensor,
+    n_node_per_frame: torch.Tensor,
+    interaction: BaseInteractionKernel,
+    prefactor: float,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    n = coord.shape[0]
+    potential = torch.zeros_like(q)
+    force = torch.zeros_like(coord)
+    atom_virial = coord.new_zeros(n, 3, 3)
+    begin = 0
+    for length in n_node_per_frame.tolist():
+        end = begin + int(length)
+        if length > 1:
+            r_f = coord[begin:end]
+            q_f = q[begin:end]
+            m = int(length)
+            idx = torch.triu_indices(m, m, offset=1, device=coord.device)
+            src, dst = idx[0], idx[1]
+            d = r_f[src] - r_f[dst]
+            r_sq = torch.sum(d * d, dim=-1)
+            value, slope = interaction.evaluate_and_slope(r_sq)
+            pot_f = torch.zeros_like(q_f)
+            pot_f = pot_f.index_add(0, src, q_f[dst] * value[:, None])
+            pot_f = prefactor * pot_f.index_add(0, dst, q_f[src] * value[:, None])
+            strength = torch.sum(q_f[src] * q_f[dst], dim=-1) * slope
+            pair_force = -strength[:, None] * d
+            f_f = torch.zeros_like(r_f).index_add(0, src, pair_force)
+            f_f = prefactor * f_f.index_add(0, dst, -pair_force)
+            half = (-0.5 * strength)[:, None, None] * d[:, :, None] * d[:, None, :]
+            av_f = r_f.new_zeros(m, 3, 3).index_add(0, src, half)
+            av_f = prefactor * av_f.index_add(0, dst, half)
+            potential[begin:end] = pot_f
+            force[begin:end] = f_f
+            atom_virial[begin:end] = av_f
+        begin = end
+    return potential, force, atom_virial.reshape(n, 9)
+
+
+def _bspline(x: torch.Tensor, order: int) -> torch.Tensor:
+    val = None
+    for j in range(order + 1):
+        term = ((-1.0) ** j * math.comb(order, j)) * torch.clamp(x - j, min=0.0) ** (
+            order - 1
+        )
+        val = term if val is None else val + term
+    return val / math.factorial(order - 1)
+
+
+def _bspline_integer_weights(order: int) -> list[float]:
+    return [
+        sum(
+            (-1.0) ** j * math.comb(order, j) * max(l + 1.0 - j, 0.0) ** (order - 1)
+            for j in range(order + 1)
+        )
+        / math.factorial(order - 1)
+        for l in range(order - 1)
+    ]
+
+
+def _next_even_2357(n: int) -> int:
+    n = max(4, int(n))
+    if n % 2 != 0:
+        n += 1
+    while True:
+        m = n
+        for p in (2, 3, 5, 7):
+            while m % p == 0:
+                m //= p
+        if m == 1:
+            return n
+        n += 2
+
+
+def _pme_energy_single_frame(
+    q: torch.Tensor,
+    coord: torch.Tensor,
+    cell: torch.Tensor,
+    strain: torch.Tensor,
+    interaction: BaseInteractionKernel,
+    order: int,
+    spacing: float,
+    prefactor: float,
+) -> torch.Tensor:
+    """Smooth B-spline PME energy for one frame (matches deepmd-kit-sog reciprocal.py)."""
+    device, dtype = coord.device, coord.dtype
+    n_node, n_ch = q.shape
+    lengths = torch.linalg.norm(cell.detach(), dim=-1).tolist()
+    n1, n2, n3 = (_next_even_2357(math.ceil(L / spacing)) for L in lengths)
+    dims = (n1, n2, n3)
+    n_mesh = n1 * n2 * n3
+
+    cell_inv = torch.linalg.inv(cell)
+    frac = coord @ cell_inv
+    frac = frac - torch.floor(frac)
+
+    shift = torch.arange(order, dtype=dtype, device=device)[None, :]
+    offset = torch.arange(order, dtype=torch.int64, device=device)[None, :]
+    index = None
+    weight = None
+    for d, n_d in enumerate(dims):
+        u = frac[:, d] * n_d
+        base = torch.floor(u)
+        w = _bspline((u - base)[:, None] + (order - 1) - shift, order)
+        m = (base.to(torch.int64)[:, None] - (order - 1) + offset) % n_d
+        if index is None:
+            index, weight = m, w
+        else:
+            index = (index[:, :, None] * n_d + m[:, None, :]).reshape(n_node, -1)
+            weight = (weight[:, :, None] * w[:, None, :]).reshape(n_node, -1)
+
+    ch_idx = torch.arange(n_ch, dtype=torch.int64, device=device)
+    target = (ch_idx[None, :] * n_mesh)[:, :, None] + index[:, None, :]
+    q_mesh = torch.zeros(n_ch * n_mesh, dtype=dtype, device=device)
+    q_mesh = q_mesh.index_add(
+        0, target.reshape(-1), (q[:, :, None] * weight[:, None, :]).reshape(-1)
+    ).reshape(n_ch, n1, n2, n3)
+    spectrum = torch.fft.rfftn(q_mesh, dim=(-3, -2, -1))
+
+    m1 = torch.fft.fftfreq(n1, d=1.0 / n1, device=device, dtype=dtype)
+    m2 = torch.fft.fftfreq(n2, d=1.0 / n2, device=device, dtype=dtype)
+    m3 = torch.fft.rfftfreq(n3, d=1.0 / n3, device=device, dtype=dtype)
+
+    a_t = cell_inv.transpose(0, 1)
+    a_t_strained = a_t - a_t @ strain
+    metric = a_t_strained @ a_t_strained.transpose(0, 1)
+    vol = torch.abs(torch.linalg.det(cell)) * (1.0 + strain[0, 0] + strain[1, 1] + strain[2, 2])
+
+    g1 = m1[:, None, None]
+    g2 = m2[None, :, None]
+    g3 = m3[None, None, :]
+    k_sq = (2.0 * math.pi) ** 2 * (
+        metric[0, 0] * g1 * g1
+        + metric[1, 1] * g2 * g2
+        + metric[2, 2] * g3 * g3
+        + 2.0 * metric[0, 1] * g1 * g2
+        + 2.0 * metric[0, 2] * g1 * g3
+        + 2.0 * metric[1, 2] * g2 * g3
+    )
+    keep = (2.0 * g1.abs() != n1) & (2.0 * g2.abs() != n2) & (2.0 * g3.abs() != n3)
+    keep = keep & ((g1 != 0.0) | (g2 != 0.0) | (g3 != 0.0))
+    safe_k_sq = torch.where(keep, k_sq, torch.ones_like(k_sq))
+    transform = interaction.kspace(safe_k_sq)
+
+    iw = _bspline_integer_weights(order)
+    factors = []
+    for m_axis, n_d in zip((m1, m2, m3), dims):
+        theta = (2.0 * math.pi / n_d) * m_axis
+        re = torch.zeros_like(theta)
+        im = torch.zeros_like(theta)
+        for l, w_l in enumerate(iw):
+            re = re + w_l * torch.cos(theta * l)
+            im = im + w_l * torch.sin(theta * l)
+        factors.append(1.0 / (re * re + im * im))
+    factor = factors[0][:, None, None] * factors[1][None, :, None] * factors[2][None, None, :]
+    influence = torch.where(
+        keep, (prefactor * transform * factor) / vol, torch.zeros_like(transform)
+    )
+
+    pot_mesh = torch.fft.irfftn(
+        spectrum * influence[None, ...], s=dims, dim=(-3, -2, -1), norm="forward"
+    )
+    stencil_pot = pot_mesh.reshape(-1)[target.reshape(-1)].reshape(n_node, n_ch, -1)
+    pot = torch.sum(stencil_pot * weight[:, None, :], dim=-1)
+    pot = pot - prefactor * interaction.contact_value(q) * q
+    return (0.5 * torch.sum(q * pot, dim=-1)).sum()
+
+
+def _mesh_reference(
+    coord: torch.Tensor,
+    q: torch.Tensor,
+    weight: torch.Tensor,
+    n_node_per_frame: torch.Tensor,
     box: torch.Tensor,
-    amp: torch.Tensor,
-    bandwidth: torch.Tensor,
-    *,
-    rcut: float,
-    spline: int = 4,
-    phi_accuracy: float = 1e-4,
-    box_tol: float = 1e-3,
-    qscale: float = 14.3996454784255,
-    self_coeff: float = 0.0,
-    remove_self: bool = True,
-    handle: int = 1,
+    interaction: BaseInteractionKernel,
+    prefactor: float,
+    order: int,
+    spacing: float,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    potential = torch.zeros_like(q)
+    force = torch.zeros_like(coord)
+    atom_virial = coord.new_zeros(coord.shape[0], 3, 3)
+    begin = 0
+    for f, length in enumerate(n_node_per_frame.tolist()):
+        length = int(length)
+        end = begin + length
+        if length > 0:
+            fq = q[begin:end].detach().requires_grad_(True)
+            fr = coord[begin:end].detach().requires_grad_(True)
+            strain = torch.zeros(3, 3, dtype=torch.float64, device=coord.device, requires_grad=True)
+            cell = box[f].reshape(3, 3).to(device=coord.device, dtype=torch.float64)
+            with torch.enable_grad():
+                e = _pme_energy_single_frame(
+                    fq, fr, cell, strain, interaction, order, spacing, prefactor
+                )
+                d_q, d_r, d_s = torch.autograd.grad(e, (fq, fr, strain))
+            ff = -d_r
+            moment = ff[:, :, None] * coord[begin:end, None, :]
+            fw = weight[begin:end]
+            cnt = torch.clamp(fw.sum(), min=1.0)
+            rest = (-d_s - moment.sum(dim=0)) / cnt
+            potential[begin:end] = d_q
+            force[begin:end] = ff
+            atom_virial[begin:end] = moment + rest * fw[:, None, None]
+        begin = end
+    return potential, force, atom_virial.reshape(-1, 9)
+
+
+def latent_charge_sum_cpu_reference(
+    coord: torch.Tensor,
+    charge: torch.Tensor,
+    node_mask: torch.Tensor,
+    n_node_per_frame: torch.Tensor,
+    total_charge: torch.Tensor,
+    box: Optional[torch.Tensor],
+    coefficient: torch.Tensor,
+    communicator: torch.Tensor,
+    kernel: int,
+    channel: int,
+    prefactor: float,
+    order: int,
+    spacing: float,
+    mesh_backend: int = 0,
+    force_mode: int = 0,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Pure-PyTorch float64 reference implementation of ``sogkspace::latent_charge_sum``."""
+    if int(communicator.reshape(-1)[0].item()) != 0:
+        raise NotImplementedError(
+            "CPU reference evaluates a single domain; multi-rank requires the CUDA op"
+        )
+    del mesh_backend, force_mode  # CPU reference always uses exact direct / B-spline PME
+    nf = n_node_per_frame.shape[0]
+    q, weight, frame, count = _charges_of_frames(
+        charge, node_mask, n_node_per_frame, total_charge, channel
+    )
+    has_cell = (
+        torch.zeros(nf, dtype=torch.bool, device="cpu")
+        if box is None
+        else torch.any(box != 0.0, dim=-1)
+    )
+    if bool(has_cell.any()) != bool(has_cell.all()):
+        raise ValueError("latent_charge_sum: every frame of a call is periodic, or none is")
+    interaction = _kernel_from_coefficient(coefficient, kernel)
+    if bool(has_cell.any()):
+        assert box is not None
+        potential, force, atom_virial = _mesh_reference(
+            coord, q, weight, n_node_per_frame, box, interaction, prefactor, order, spacing
+        )
+    else:
+        potential, force, atom_virial = _direct_reference(
+            coord, q, n_node_per_frame, interaction, prefactor
+        )
+    virial = coord.new_zeros(nf, 9).index_add(0, frame, atom_virial)
+    atom_energy = 0.5 * torch.sum(q * potential, dim=-1, keepdim=True)
+    grad_q = potential * weight[:, None]
+    if channel >= 0:
+        mean = coord.new_zeros(nf).index_add(0, frame, grad_q[:, channel])
+        grad_q = grad_q.clone()
+        grad_q[:, channel] = grad_q[:, channel] - (mean / count)[frame] * weight
+    return (
+        atom_energy,
+        grad_q.to(charge.dtype),
+        force.to(charge.dtype),
+        atom_virial.to(charge.dtype),
+        virial.to(charge.dtype),
+    )
+
+
+def _fake(
+    coord: torch.Tensor,
+    charge: torch.Tensor,
+    node_mask: torch.Tensor,
+    n_node_per_frame: torch.Tensor,
+    total_charge: torch.Tensor,
+    box: Optional[torch.Tensor],
+    coefficient: torch.Tensor,
+    communicator: torch.Tensor,
+    kernel: int,
+    channel: int,
+    prefactor: float,
+    order: int,
+    spacing: float,
+    mesh_backend: int = 0,
+    force_mode: int = 0,
 ):
-    """Run the in-graph SOG solve; returns ``(v, F_dir, vir6)``.
+    n = coord.shape[0]
+    return (
+        coord.new_empty(n, 1),
+        torch.empty_like(charge),
+        charge.new_empty(n, 3),
+        charge.new_empty(n, 9),
+        charge.new_empty(n_node_per_frame.shape[0], 9),
+    )
 
-    ``bandwidth`` must be the **squared** bandwidths (the C++ kernel consumes
-    ``exp(-0.5 * bandwidth * k^2)``); ``amp`` is the internal amplitude.
-    The op is CUDA-only: the caller must supply CUDA tensors.
+
+@cache
+def _register() -> None:
+    torch.library.register_fake(f"{OP_NAMESPACE}::latent_charge_sum")(_fake)
+    library = torch.library.Library(OP_NAMESPACE, "IMPL")
+    library.impl("latent_charge_sum", latent_charge_sum_cpu_reference, "CPU")
+    _register.library = library  # keep registration alive
+
+
+def ensure_registered() -> None:
+    ns = _namespace()
+    if ns is not None and isinstance(
+        getattr(ns, "latent_charge_sum", None), torch._ops.OpOverloadPacket
+    ):
+        _register()
+
+
+# ── high-level typed wrapper ─────────────────────────────────────────────
+
+
+def _cached_operator_args(kernel: BaseInteractionKernel) -> tuple[int, torch.Tensor]:
+    stamp = kernel.version_stamp()
+    cached = getattr(kernel, "_sog_op_args_cache", None)
+    if cached is not None and cached[0] == stamp:
+        return cached[1], cached[2]
+    code, coef = kernel.operator_arguments()
+    kernel._sog_op_args_cache = (stamp, code, coef)
+    kernel._sog_op_coef_dev_cache = None
+    return code, coef
+
+
+def latent_charge_sum(
+    coord: torch.Tensor,
+    charge: torch.Tensor,
+    node_mask: torch.Tensor,
+    n_node_per_frame: torch.Tensor,
+    total_charge: torch.Tensor,
+    kernel: BaseInteractionKernel,
+    *,
+    channel: int = 0,
+    prefactor: float = COULOMB_CONSTANT,
+    communicator: Optional[torch.Tensor] = None,
+    box: Optional[torch.Tensor] = None,
+    order: int = 6,
+    spacing: Optional[float] = None,
+    mesh_backend: str = "midtown",
+    force_mode: str = "ad",
+    accuracy: float = grid_rule.DEFAULT_ACCURACY,
+    accuracy_metric: str = "energy",
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Call ``sogkspace::latent_charge_sum`` (CUDA op or CPU reference).
+
+    Parameters
+    ----------
+    coord : (N, 3) float64
+    charge : (N, C) float32 (or (N,) auto-unsqueezed to (N, 1))
+    node_mask : (N,) bool
+    n_node_per_frame : (F,) int64
+    total_charge : (F,) float64
+    kernel : SOGKernel or LESKernel
+    box : (F, 9) float64 CPU tensor (or (3, 3) / (9,)), or None for non-periodic.
+          Pin memory (``box.pin_memory()``) for CUDA Graph Replay under NPT.
     """
-    require_op()
-    q = _check_q_pos(q, pos)
-    box9 = as_box9(box)
-    if not q.is_cuda:
-        raise OpUnavailableError(
-            "sogkspace::solve_auto is CUDA-only; move the tensors to CUDA or "
-            "use the pure-PyTorch reference backend"
+    if not isinstance(kernel, BaseInteractionKernel):
+        raise TypeError(
+            f"sog.v2 requires a real-space BaseInteractionKernel (SOGKernel/LESKernel), "
+            f"got {type(kernel).__name__}"
         )
-    for name, t in (("amp", amp), ("bandwidth", bandwidth)):
-        if t.dim() != 1 or t.numel() == 0:
-            raise ValueError(f"{name} must be a non-empty 1-D tensor")
-    if amp.numel() != bandwidth.numel():
+    if not kernel_eligible(kernel):
+        raise ValueError(f"kernel {kernel!r} is not supported by latent_charge_sum")
+
+    if charge.dim() == 1:
+        charge = charge.unsqueeze(1)
+    if box is not None:
+        if box.shape == (3, 3) or box.shape == (9,):
+            box = box.reshape(1, 9)
+        elif box.dim() == 3 and box.shape[1:] == (3, 3):
+            box = box.reshape(box.shape[0], 9)
+        if box.device.type != "cpu" or box.dtype != torch.float64:
+            box = box.detach().to(device="cpu", dtype=torch.float64).contiguous()
+        else:
+            box = box.contiguous()
+
+    try:
+        backend_code = MESH_BACKEND_CODES[mesh_backend]
+    except KeyError as exc:
         raise ValueError(
-            f"amp and bandwidth must have the same length "
-            f"({amp.numel()} vs {bandwidth.numel()})"
+            f"unknown mesh_backend {mesh_backend!r}; expected 'bspline', 'midtown', or 'quads'"
+        ) from exc
+    try:
+        force_code = FORCE_MODE_CODES[force_mode]
+    except KeyError as exc:
+        raise ValueError(
+            f"unknown force_mode {force_mode!r}; expected 'ad' or 'ik'"
+        ) from exc
+    if force_code != 0 and backend_code == 0:
+        raise ValueError("force_mode='ik' requires mesh_backend='midtown' or 'quads'")
+
+    eff_order = grid_rule.effective_order(mesh_backend, order)
+    if spacing is None:
+        if box is not None:
+            spacing_val = grid_rule.spacing(
+                mesh_backend,
+                eff_order,
+                kernel.sigma_min(),
+                kernel.kspace_cutoff(),
+                accuracy=accuracy,
+                force_mode=force_mode,
+                metric=accuracy_metric,
+            )
+        else:
+            spacing_val = 1.0
+    else:
+        spacing_val = float(spacing)
+
+    if communicator is None:
+        communicator = torch.zeros(1, dtype=torch.int64, device="cpu")
+
+    code, coef_cpu = _cached_operator_args(kernel)
+    coord_64 = coord.to(torch.float64).contiguous()
+    charge_32 = charge.to(torch.float32).contiguous()
+    mask_b = node_mask.to(torch.bool).contiguous()
+    nf_64 = n_node_per_frame.to(device=coord_64.device, dtype=torch.int64).contiguous()
+    qtot_64 = total_charge.to(device=coord_64.device, dtype=torch.float64).contiguous()
+
+    if coord_64.is_cuda:
+        require_op()
+        if backend_code != 0 and box is not None:
+            coef_arg = coef_cpu
+        else:
+            dev_cache = getattr(kernel, "_sog_op_coef_dev_cache", None)
+            if dev_cache is not None and dev_cache[0] == coord_64.device:
+                coef_arg = dev_cache[1]
+            else:
+                coef_arg = coef_cpu.to(coord_64.device)
+                kernel._sog_op_coef_dev_cache = (coord_64.device, coef_arg)
+        return torch.ops.sogkspace.latent_charge_sum(
+            coord_64,
+            charge_32,
+            mask_b,
+            nf_64,
+            qtot_64,
+            box,
+            coef_arg,
+            communicator,
+            int(code),
+            int(channel),
+            float(prefactor),
+            int(eff_order),
+            float(spacing_val),
+            int(backend_code),
+            int(force_code),
         )
-    v, f_dir, vir6 = torch.ops.sogkspace.solve_auto(
-        int(handle), q.contiguous(), pos.contiguous(), box9.contiguous(),
-        amp.to(device=q.device, dtype=torch.float64).contiguous(),
-        bandwidth.to(device=q.device, dtype=torch.float64).contiguous(),
-        float(rcut), int(spline), float(phi_accuracy), float(box_tol),
-        float(qscale), float(self_coeff), bool(remove_self),
+
+    # CPU path: dispatch via op if loaded, else direct pure-PyTorch reference.
+    if _op_loaded():
+        return torch.ops.sogkspace.latent_charge_sum(
+            coord_64,
+            charge_32,
+            mask_b,
+            nf_64,
+            qtot_64,
+            box,
+            coef_cpu,
+            communicator,
+            int(code),
+            int(channel),
+            float(prefactor),
+            int(eff_order),
+            float(spacing_val),
+            int(backend_code),
+            int(force_code),
+        )
+    return latent_charge_sum_cpu_reference(
+        coord_64,
+        charge_32,
+        mask_b,
+        nf_64,
+        qtot_64,
+        box,
+        coef_cpu,
+        communicator,
+        int(code),
+        int(channel),
+        float(prefactor),
+        int(eff_order),
+        float(spacing_val),
+        int(backend_code),
+        int(force_code),
     )
-    return v, f_dir, vir6
 
 
-def neutralize(q: torch.Tensor, n_local=None) -> torch.Tensor:
-    """Gauge projection: global owned mean removed, ghost rows zeroed."""
-    require_op()
-    if not torch.is_tensor(q):
-        raise TypeError("q must be a torch.Tensor")
-    n = q.shape[0]
-    nl = _n_local_tensor(n_local, n, dtype=q.dtype, device=q.device)
-    return torch.ops.sogkspace.neutralize(q, nl)
-
-
-def qmean(q: torch.Tensor, n_local=None) -> torch.Tensor:
-    """Global owned-prefix mean per charge channel (value-only)."""
-    require_op()
-    n = q.shape[0]
-    nl = _n_local_tensor(n_local, n, dtype=q.dtype, device=q.device)
-    return torch.ops.sogkspace.qmean(q, nl)
-
-
-def set_comm(comm_ptr: int) -> None:
-    """Register the framework's MPI communicator (LAMMPS ``world``)."""
-    require_op()
-    torch.ops.sogkspace.set_comm(int(comm_ptr))
-
-
-def last_grid(handle: int = 1) -> torch.Tensor:
-    """Return the ``(nx, ny, nz)`` mesh the last ``solve_auto`` used."""
-    require_op()
-    return torch.ops.sogkspace.last_grid(int(handle))
-
-
-def destroy(handle: int = 1) -> None:
-    """Release the solver state attached to ``handle``."""
-    if not _op_loaded():
-        return
-    torch.ops.sogkspace.destroy(int(handle))
-
-
-# ── exact autograd rule for neutralize ───────────────────────────────────
-
-
-def _neutralize_setup_context(ctx, inputs, output):
-    q, n_local = inputs
-    ctx.save_for_backward(n_local)
-    ctx.n_total = q.shape[0]
-    ctx.q_ndim = q.dim()
-    ctx.dtype = q.dtype
-
-
-def _neutralize_backward(ctx, grad_out):
-    (n_local,) = ctx.saved_tensors
-    # Owned rows are the [0, n_local) prefix; the forward zeroes the rest, so
-    # their VJP is exactly zero (a constant output row).
-    node_index = torch.arange(ctx.n_total, dtype=torch.int64, device=grad_out.device)
-    owned = (node_index < n_local.reshape(-1)[0]).to(grad_out.dtype)
-    if ctx.q_ndim > 1:
-        owned = owned.reshape((-1,) + (1,) * (ctx.q_ndim - 1))
-    # Global (all-rank) mean of the cotangent over the owned rows.
-    mean = torch.ops.sogkspace.qmean(grad_out, n_local)
-    return owned * (grad_out - mean), None
-
-
-def register_neutralize_autograd() -> None:
-    """Register the exact VJP on ``sogkspace::neutralize`` (idempotent).
-
-    The forward is a value-only CUDA kernel; without this rule ``sum(v*qn)``
-    does not backpropagate through the projection and the charge-response
-    force silently loses the ``-mean`` term.  The backward calls only
-    ``qmean`` and elementwise ops, so make_fx / ``torch.export`` / AOTI can
-    trace it (never a C++ ``autograd::Function``).
-    """
-    global _NEUTRALIZE_AUTGRAD_REGISTERED
-    if _NEUTRALIZE_AUTGRAD_REGISTERED:
-        return
-    require_op()
-    torch.library.register_autograd(
-        f"{OP_NAMESPACE}::neutralize",
-        _neutralize_backward,
-        setup_context=_neutralize_setup_context,
-    )
-    _NEUTRALIZE_AUTGRAD_REGISTERED = True
+__all__ = [
+    "OP_NAMESPACE",
+    "DEFAULT_LIB_ENV",
+    "MAX_CHANNELS",
+    "MAX_GAUSSIANS",
+    "MAX_ORDER",
+    "MESH_BACKEND_CODES",
+    "FORCE_MODE_CODES",
+    "OpUnavailableError",
+    "resolve_library",
+    "load_op_library",
+    "op_available",
+    "require_op",
+    "ensure_registered",
+    "kernel_eligible",
+    "latent_charge_sum_cpu_reference",
+    "latent_charge_sum",
+]

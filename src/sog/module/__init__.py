@@ -1,3 +1,5 @@
 from .atomwise import Atomwise
 from .bec import BEC
-from .gaussian import Gaussian
+from .blocks import Dense, build_mlp
+
+__all__ = ["Atomwise", "BEC", "Dense", "build_mlp"]

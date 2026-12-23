@@ -8,6 +8,8 @@ __pycache__/
 
 *.egg-info/
 build/
+op/build/
+build_op/
 dist/
 
 # Local environments
