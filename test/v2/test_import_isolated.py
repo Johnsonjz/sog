@@ -10,8 +10,12 @@ pytestmark = pytest.mark.v2
 
 
 def _run(code: str, env: dict | None = None):
+    import pathlib
+
     e = dict(os.environ)
     e.pop("SOG_KS_OP_LIB", None)
+    src = str(pathlib.Path(__file__).resolve().parents[2] / "src")
+    e["PYTHONPATH"] = src + (os.pathsep + e["PYTHONPATH"] if e.get("PYTHONPATH") else "")
     if env:
         e.update(env)
     return subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, env=e)

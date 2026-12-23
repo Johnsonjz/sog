@@ -223,6 +223,7 @@ def compute_quads_fft(
     norm_factor: float = 1.0,
     compute_force: bool = False,
     compute_virial: bool = False,
+    remove_self_interaction: bool = True,
 ) -> Dict[str, Optional[torch.Tensor]]:
     """SOG long-range energy/forces/virial via QuadS spreading + FFT, exact Form-A green."""
     device, dtype = r.device, r.dtype
@@ -288,8 +289,8 @@ def compute_quads_fft(
     rho_sq = rho_k.real ** 2 + rho_k.imag ** 2
 
     energy = 0.5 * vol_val * s2 * (_rfft_w * green_k * rho_sq).sum()
-    # Self-energy (matching Ewald's -α·Σq²/√π): -Σq² · Σ_{k≠0}K/(2V)
-    energy = energy - (q * q).sum() * diag_sum_fft
+    if remove_self_interaction:
+        energy = energy - (q * q).sum() * diag_sum_fft
     energy = energy * norm_factor
 
     result: Dict[str, Optional[torch.Tensor]] = {"energy": energy, "forces": None, "virial": None}

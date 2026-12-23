@@ -385,11 +385,8 @@ class Sog(nn.Module):
                     "the graph (do not wrap the call in torch.no_grad)."
                 )
             leaves.append(positions)
-        if need_virial:
-            if cell is None:
-                raise ValueError(
-                    "A periodic `cell` is required to obtain the virial by autograd."
-                )
+        need_box_vir = False
+        if need_virial and cell is not None:
             if not cell.requires_grad:
                 raise ValueError(
                     "This solver path computes no analytic virial, so the "
@@ -398,8 +395,16 @@ class Sog(nn.Module):
                     "the call and keep the graph (do not wrap in torch.no_grad)."
                 )
             leaves.append(cell)
+            need_box_vir = True
 
         if not leaves:
+            if need_virial:
+                n_frames = int(energy.shape[0])
+                outer = torch.einsum("ic,id->icd", forces, positions)
+                pos_vir = torch.zeros(
+                    n_frames, 3, 3, dtype=outer.dtype, device=outer.device
+                ).index_add_(0, batch, outer)
+                return forces, pos_vir
             return forces, None
 
         grads = torch.autograd.grad(
@@ -407,6 +412,7 @@ class Sog(nn.Module):
             leaves,
             create_graph=torch.is_grad_enabled(),
             retain_graph=True,
+            allow_unused=True,
         )
         force = forces
         if want_force:
@@ -417,16 +423,20 @@ class Sog(nn.Module):
 
         virial = None
         if need_virial:
-            grad_h = grads[-1]
-            if grad_h is None:
-                raise RuntimeError("the energy does not depend on `cell`.")
             n_frames = int(energy.shape[0])
             outer = torch.einsum("ic,id->icd", force, positions)  # [N,3,3]
             pos_vir = torch.zeros(
                 n_frames, 3, 3, dtype=outer.dtype, device=outer.device
             ).index_add_(0, batch, outer)
-            box_vir = -torch.einsum("fga,fgb->fab", grad_h, cell)
-            virial = pos_vir + box_vir
+            if need_box_vir:
+                grad_h = grads[-1]
+                if grad_h is not None:
+                    box_vir = -torch.einsum("fga,fgb->fab", grad_h, cell)
+                    virial = pos_vir + box_vir
+                else:
+                    virial = pos_vir
+            else:
+                virial = pos_vir
 
         return force, virial
 

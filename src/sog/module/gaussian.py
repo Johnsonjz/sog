@@ -550,52 +550,61 @@ class Gaussian(nn.Module):
                         _nk_max, _n_dl_float,
                     )
             elif n_total > 0:
-                _waste = (nf_b * _nloc_max - n_total) / n_total
-                if _waste <= _waste_threshold:
-                    # Level 1: full-padding batched (atoms already in canonical order from PyG)
-                    if _print_diag:
-                        print(f"[SOG-DIAG] batched gate → Level 1 (full pad): waste={_waste:.2%}")
-                    _batched_energy = self._compute_bundle_direct_batched(
-                        q, r, cell, nf_b, _nloc_by_frame,
-                        _nk_max, _n_dl_float,
-                    )
-                else:
-                    # Level 2: greedy grouping
-                    _groups = self._greedy_group_by_nloc(_nloc_by_frame, _waste_threshold)
-                    if _print_diag:
-                        _g_sizes = [len(g) for g in _groups]
-                        print(f"[SOG-DIAG] batched gate → Level 2 (grouped): waste={_waste:.2%} "
-                              f"groups={_g_sizes}")
-                    _batched_energy = q.new_zeros(nf_b)  # type: ignore[union-attr]
-                    for _group in _groups:
-                        _g_indices = [gi for gi, _ in _group]
-                        _g_nlocs = [gn for _, gn in _group]
-                        _g_nf = len(_group)
-                        if _g_nf == 0:
-                            continue
-                        # Gather atoms for this group (frames may be non-contiguous
-                        # after sorting by nloc)
-                        _g_r_parts = []
-                        _g_q_parts = []
-                        _cumsum = 0
-                        _cumsum_map = {}
-                        for _orig_idx in range(nf_b):
-                            _cumsum_map[_orig_idx] = _cumsum
-                            _cumsum += _nloc_by_frame[_orig_idx]
-                        for _orig_idx, _ in _group:
-                            _start = _cumsum_map[_orig_idx]
-                            _nl = _nloc_by_frame[_orig_idx]
-                            _g_r_parts.append(r[_start : _start + _nl])
-                            _g_q_parts.append(q[_start : _start + _nl])
-                        _g_r = torch.cat(_g_r_parts, dim=0)
-                        _g_q = torch.cat(_g_q_parts, dim=0)
-                        _g_cell = cell[_g_indices]
-                        _g_energy = self._compute_bundle_direct_batched(
-                            _g_q, _g_r, _g_cell, _g_nf, _g_nlocs,
+                _canonical_mixed = torch.equal(
+                    batch,
+                    torch.arange(
+                        nf_b, device=batch.device, dtype=batch.dtype
+                    ).repeat_interleave(
+                        torch.tensor(_nloc_by_frame, device=batch.device, dtype=torch.int64)
+                    ),
+                )
+                if _canonical_mixed:
+                    _waste = (nf_b * _nloc_max - n_total) / n_total
+                    if _waste <= _waste_threshold:
+                        # Level 1: full-padding batched (atoms in canonical contiguous order)
+                        if _print_diag:
+                            print(f"[SOG-DIAG] batched gate → Level 1 (full pad): waste={_waste:.2%}")
+                        _batched_energy = self._compute_bundle_direct_batched(
+                            q, r, cell, nf_b, _nloc_by_frame,
                             _nk_max, _n_dl_float,
                         )
-                        for _j, _orig_idx in enumerate(_g_indices):
-                            _batched_energy[_orig_idx] = _g_energy[_j]
+                    else:
+                        # Level 2: greedy grouping
+                        _groups = self._greedy_group_by_nloc(_nloc_by_frame, _waste_threshold)
+                        if _print_diag:
+                            _g_sizes = [len(g) for g in _groups]
+                            print(f"[SOG-DIAG] batched gate → Level 2 (grouped): waste={_waste:.2%} "
+                                  f"groups={_g_sizes}")
+                        _batched_energy = q.new_zeros(nf_b)  # type: ignore[union-attr]
+                        for _group in _groups:
+                            _g_indices = [gi for gi, _ in _group]
+                            _g_nlocs = [gn for _, gn in _group]
+                            _g_nf = len(_group)
+                            if _g_nf == 0:
+                                continue
+                            # Gather atoms for this group (frames may be non-contiguous
+                            # after sorting by nloc)
+                            _g_r_parts = []
+                            _g_q_parts = []
+                            _cumsum = 0
+                            _cumsum_map = {}
+                            for _orig_idx in range(nf_b):
+                                _cumsum_map[_orig_idx] = _cumsum
+                                _cumsum += _nloc_by_frame[_orig_idx]
+                            for _orig_idx, _ in _group:
+                                _start = _cumsum_map[_orig_idx]
+                                _nl = _nloc_by_frame[_orig_idx]
+                                _g_r_parts.append(r[_start : _start + _nl])
+                                _g_q_parts.append(q[_start : _start + _nl])
+                            _g_r = torch.cat(_g_r_parts, dim=0)
+                            _g_q = torch.cat(_g_q_parts, dim=0)
+                            _g_cell = cell[_g_indices]
+                            _g_energy = self._compute_bundle_direct_batched(
+                                _g_q, _g_r, _g_cell, _g_nf, _g_nlocs,
+                                _nk_max, _n_dl_float,
+                            )
+                            for _j, _orig_idx in enumerate(_g_indices):
+                                _batched_energy[_orig_idx] = _g_energy[_j]
 
             if _batched_energy is not None:
                 return {
@@ -674,6 +683,7 @@ class Gaussian(nn.Module):
                             norm_factor=self.norm_factor,
                             compute_force=True,
                             compute_virial=compute_virial,
+                            remove_self_interaction=self.remove_self_interaction,
                         )
                         pot_now += result["energy"]
                         if result["forces"] is not None:
@@ -702,6 +712,7 @@ class Gaussian(nn.Module):
                             self.cubes2_order,
                             _get_xi(self.cubes2_order),
                             self.norm_factor,
+                            self.remove_self_interaction,
                         )
                         pot_now += e_ch
 
@@ -748,6 +759,7 @@ class Gaussian(nn.Module):
                         norm_factor=self.norm_factor,
                         compute_force=need_force,
                         compute_virial=compute_virial,
+                        remove_self_interaction=self.remove_self_interaction,
                     )
                     pot_now += result["energy"]
                     if result["forces"] is not None:
@@ -861,11 +873,14 @@ class Gaussian(nn.Module):
 
         amp = self.amp.to(dtype=r_raw.dtype, device=r_raw.device).view(1, 1, -1)
         bw2 = self._bw2().to(dtype=r_raw.dtype, device=r_raw.device).view(1, 1, -1)
-        kernel = amp * torch.exp(-0.5 * r_sq / bw2)
-        kernel = kernel.sum(dim=-1)
+        # Inverse 3D Fourier transform of K(k) = sum_m A_m exp(-0.5 * bw2_m * k^2):
+        #   g(r) = sum_m A_m * (2 * pi * bw2_m)^(-3/2) * exp(-0.5 * r^2 / bw2_m)
+        real_amp = amp * (2.0 * math.pi * bw2) ** (-1.5)
+        kernel = (real_amp * torch.exp(-0.5 * r_sq / bw2)).sum(dim=-1)
 
-        diag = torch.arange(n, device=r_raw.device)
-        kernel[diag, diag] = 0.0
+        if self.remove_self_interaction:
+            diag_mask = torch.eye(n, dtype=torch.bool, device=r_raw.device)
+            kernel = kernel.masked_fill(diag_mask, 0.0)
 
         pair_q = q.unsqueeze(0) * q.unsqueeze(1)
         pot = 0.5 * torch.sum(pair_q * kernel.unsqueeze(-1))
@@ -1019,17 +1034,31 @@ class Gaussian(nn.Module):
             norms = torch.norm(box, dim=1)
             nk = tuple(max(1, int(v.item() / _n_dl)) for v in norms)
 
-        # ── Direct-path cache: skip g_cart/kfac/diag_sum when box is unchanged ──
-        # Disabled (use_direct_cache=False) for multi-frame training batches, where
-        # every frame has a distinct box so the cache never hits and the box_hash
-        # .tolist() is a pure per-frame sync.
-        if prefilter and use_direct_cache:
+        # ── Direct-path cache: skip g_cart/kfac/diag_sum when box and kernel are unchanged ──
+        # Disabled when kernel parameters require grad (cached tensors are detached)
+        # or for multi-frame training batches (use_direct_cache=False).
+        _can_cache_direct = (
+            prefilter
+            and use_direct_cache
+            and (not self.amp.requires_grad)
+            and (not self._bw2().requires_grad)
+        )
+        if _can_cache_direct:
             box_hash = tuple(
                 float(x)
                 for x in box.detach().reshape(-1).mul(1e6).round().div(1e6).tolist()
             )
-            cache_key = (self._device_key(runtime_device), str(real_dtype),
-                         int(round(_n_dl, 8)), box_hash)
+            param_hash = (
+                tuple(float(x) for x in self.amp.detach().reshape(-1).tolist()),
+                tuple(float(x) for x in self._bw2().detach().reshape(-1).tolist()),
+            )
+            cache_key = (
+                self._device_key(runtime_device),
+                str(real_dtype),
+                int(round(_n_dl, 8)),
+                box_hash,
+                param_hash,
+            )
             cached = self._direct_state_cache.get(cache_key)
             if cached is not None:
                 g_cart_c, kfac_c, diag_c = cached
@@ -1075,7 +1104,7 @@ class Gaussian(nn.Module):
             kfac_out = (amp * torch.exp(-0.5 * bw2 * k_sq_flat.unsqueeze(-1))).sum(dim=-1)  # [K]
             diag_sum = self_diag(amp, bw2)  # exact closed form (volume-extensive)
             # Cache for future frames with the same box (when enabled).
-            if use_direct_cache:
+            if _can_cache_direct:
                 self._direct_state_cache[cache_key] = (
                     g_cart_out.detach(), kfac_out.detach(), diag_sum.detach())
                 if len(self._direct_state_cache) > self._max_cache_size:
@@ -1250,7 +1279,10 @@ class Gaussian(nn.Module):
 
         # k=0: identically zero for charge-neutral systems (Q=0), matching Ewald convention.
         if self.charge_neutral_lambda is not None and self.charge_neutral_lambda > 0:
-            _q_mean = (q_f.sum(dim=(1, 2)) / (_nloc_tensor if _nloc_tensor is not None else _nloc_max)).unsqueeze(1)  # [nf,1]
+            if _nloc_tensor is not None:
+                _q_mean = q_f.sum(dim=1) / _nloc_tensor.unsqueeze(1)  # [nf, nch]
+            else:
+                _q_mean = q_f.sum(dim=1) / float(_nloc_max)  # [nf, nch]
             pot = pot + float(self.charge_neutral_lambda) * (_q_mean ** 2).sum(dim=1)
         return pot  # [nf]
 

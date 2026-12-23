@@ -453,9 +453,9 @@ def cubes2_spread(
     iy0 = torch.floor(fy).long()
     iz0 = torch.floor(fz).long()
 
-    tx = fx - ix0.float()
-    ty = fy - iy0.float()
-    tz = fz - iz0.float()
+    tx = fx - ix0.to(dtype)
+    ty = fy - iy0.to(dtype)
+    tz = fz - iz0.to(dtype)
 
     # Batch all nodes into single scatter_add_
     all_idx, all_w = _cubes2_all_node_indices_weights(
@@ -509,9 +509,9 @@ def cubes2_interpolate(
     iy0 = torch.floor(fy).long()
     iz0 = torch.floor(fz).long()
 
-    tx = fx - ix0.float()
-    ty = fy - iy0.float()
-    tz = fz - iz0.float()
+    tx = fx - ix0.to(dtype)
+    ty = fy - iy0.to(dtype)
+    tz = fz - iz0.to(dtype)
 
     # Batch all nodes into single gather + reshape+sum
     all_idx, all_w = _cubes2_all_node_indices_weights(
@@ -569,9 +569,9 @@ def cubes2_interpolate_potential(
     iy0 = torch.floor(fy).long()
     iz0 = torch.floor(fz).long()
 
-    tx = fx - ix0.float()
-    ty = fy - iy0.float()
-    tz = fz - iz0.float()
+    tx = fx - ix0.to(dtype)
+    ty = fy - iy0.to(dtype)
+    tz = fz - iz0.to(dtype)
 
     # Batch all nodes into single gather + reshape+sum
     all_idx, all_w = _cubes2_all_node_indices_weights(
@@ -616,6 +616,7 @@ class Cubes2FFTFunction(torch.autograd.Function):
         order: int,                # CubeS₂ spline order (4 or 6)
         xi: float,                 # CubeS₂ xi parameter
         norm_factor: float,        # energy unit conversion
+        remove_self_interaction: bool = True,
     ) -> torch.Tensor:
         device = r.device
         dtype = r.dtype
@@ -676,15 +677,12 @@ class Cubes2FFTFunction(torch.autograd.Function):
         kfac_fft = kfac_fft.masked_fill(k_sq > k_sq_max, 0.0)
 
         # ── Green function via analytic variance-subtraction (paper Eq. 70) ──
-        # G(k) = K(k²)·exp(+Σ_α σ_{s,α}² k_α²), σ_{s,α}=ξ₀·Δ_α. No division by
-        # the spline influence (unstable for non-convolutional CubeS₂).
-        sig_sx2 = (xi * lx / nx) ** 2
-        sig_sy2 = (xi * ly / ny) ** 2
-        sig_sz2 = (xi * lz / nz) ** 2
-        kx2_p = (KX_phys ** 2).permute(2, 1, 0)
-        ky2_p = (KY_phys ** 2).permute(2, 1, 0)
-        kz2_p = (KZ_phys ** 2).permute(2, 1, 0)
-        deconv = torch.exp(sig_sx2 * kx2_p + sig_sy2 * ky2_p + sig_sz2 * kz2_p)
+        # In fractional coordinates the spreading width per mode is
+        # (2π ξ m_d / n_d), which is exact for both orthorhombic and triclinic cells.
+        dx_f = (two_pi * xi * MX / float(nx)) ** 2
+        dy_f = (two_pi * xi * MY / float(ny)) ** 2
+        dz_f = (two_pi * xi * MZ / float(nz)) ** 2
+        deconv = torch.exp((dx_f + dy_f + dz_f).permute(2, 1, 0)).to(dtype=dtype)
         green_k = kfac_fft * deconv
         green_k[0, 0, 0] = 0.0
         green_k = green_k.masked_fill(k_sq > k_sq_max, 0.0)
@@ -708,8 +706,8 @@ class Cubes2FFTFunction(torch.autograd.Function):
         rho_sq = rho_k.real**2 + rho_k.imag**2
 
         energy = 0.5 * volume * s2 * (_rfft_w * green_k * rho_sq).sum()
-        # Self-energy (matching Ewald's -α·Σq²/√π): -Σq² · Σ_{k≠0}K/(2V)
-        energy = energy - (q * q).sum() * diag_sum_fft
+        if remove_self_interaction:
+            energy = energy - (q * q).sum() * diag_sum_fft
         energy = energy * norm_factor
 
         # ── Save intermediates for backward ──
@@ -727,6 +725,7 @@ class Cubes2FFTFunction(torch.autograd.Function):
         ctx.xi = xi
         ctx.order = order
         ctx.diag_sum_fft = diag_sum_fft
+        ctx.remove_self_interaction = bool(remove_self_interaction)
         # ── Save for amp/bw gradient computation ──
         ctx.deconv = deconv.detach()                  # exp(+Σ σ_{s,α}² k_α²)
         ctx.k_sq = k_sq                                # k² grid
@@ -796,7 +795,8 @@ class Cubes2FFTFunction(torch.autograd.Function):
         grad_q = potential * N3 * norm_factor
 
         # Self-energy gradient: ∂/∂q of -(q²)·diag_sum = -2q·diag_sum
-        grad_q = grad_q - 2.0 * q * ctx.diag_sum_fft * norm_factor
+        if ctx.remove_self_interaction:
+            grad_q = grad_q - 2.0 * q * ctx.diag_sum_fft * norm_factor
 
         # ∂E/∂r = -force  (force = -∂E/∂r, so ∂E/∂r = -explicit_force)
         grad_r = grad_output * (-explicit_force)
@@ -837,17 +837,19 @@ class Cubes2FFTFunction(torch.autograd.Function):
 
             if ctx.needs_input_grad[3]:
                 grad_amp = prefactor_main * weighted.sum(dim=(1, 2, 3))  # [M]
-                # Closed-form self: ∂E_self/∂amp_m = -½·Q²·(2π bw_m)^(-3/2)
-                grad_amp = grad_amp - ctx.q_sq_sum * 0.5 * (two_pi_bw * bw2_bw) ** (-1.5)
+                if ctx.remove_self_interaction:
+                    # Closed-form self: ∂E_self/∂amp_m = -½·Q²·(2π bw_m)^(-3/2)
+                    grad_amp = grad_amp - ctx.q_sq_sum * 0.5 * (two_pi_bw * bw2_bw) ** (-1.5)
 
             if ctx.needs_input_grad[4]:
                 ksq_w = (-0.5 * k_sq_4d) * weighted        # [M, nz, ny, nx//2+1]
                 amp_4d = amp_bw.view(M, 1, 1, 1)
                 grad_bw2 = prefactor_main * (amp_4d * ksq_w).sum(dim=(1, 2, 3))
-                # Closed-form self: ∂E_self/∂bw_m = +¾·Q²·amp_m·(2π)^(-3/2)·bw_m^(-5/2)
-                grad_bw2 = grad_bw2 - ctx.q_sq_sum * (
-                    0.5 * amp_bw * (-1.5) * two_pi_bw ** (-1.5) * bw2_bw ** (-2.5)
-                )
+                if ctx.remove_self_interaction:
+                    # Closed-form self: ∂E_self/∂bw_m = +¾·Q²·amp_m·(2π)^(-3/2)·bw_m^(-5/2)
+                    grad_bw2 = grad_bw2 - ctx.q_sq_sum * (
+                        0.5 * amp_bw * (-1.5) * two_pi_bw ** (-1.5) * bw2_bw ** (-2.5)
+                    )
 
             if ctx.needs_input_grad[3] and grad_amp is not None:
                 grad_amp = grad_amp * norm_factor * grad_output
@@ -855,10 +857,11 @@ class Cubes2FFTFunction(torch.autograd.Function):
                 grad_bw2 = grad_bw2 * norm_factor * grad_output
 
         # Return grads for: q, r, cell, amp, bw2, volume_val, diag_sum_val,
-        #                   cubes2_phi_max, n_dl, r_c, b, order, xi, norm_factor
+        #                   cubes2_phi_max, n_dl, r_c, b, order, xi, norm_factor,
+        #                   remove_self_interaction
         return (grad_q_out, grad_r, None, grad_amp, grad_bw2, None, None,
                 None, None, None, None, None,
-                None, None)
+                None, None, None)
 
 
 # ── Reciprocal-space virial (energy + self-energy strain derivatives) ──
@@ -917,6 +920,7 @@ def compute_cubes2_fft(
     compute_force: bool = False,
     compute_virial: bool = False,
     compute_dq: bool = False,
+    remove_self_interaction: bool = True,
 ) -> Dict[str, Optional[torch.Tensor]]:
     """Compute SOG long-range energy/forces via CubeS₂ + PyTorch FFT.
 
@@ -995,19 +999,13 @@ def compute_cubes2_fft(
     kfac_fft = kfac_fft.masked_fill(k_sq > k_sq_max, 0.0)
 
     # ── Green function via analytic variance-subtraction (paper Eq. 70) ──
-    # CubeS₂ spreading approximates an ideal Gaussian of variance σ_s²=(ξ₀Δ)²
-    # per axis; the deconvolution is analytic: G(k)=K(k²)·exp(+Σ_α σ_{s,α}² k_α²)
-    # = Σ_m amp_m exp(-½(bw_m − 2σ_s²)k²) (isotropic grid). No division by the
-    # spline influence → stable, O(Δ^{2ν}) accurate, matches the direct k-sum.
-    # (The SPME-division form K/|Φ|² is unstable for the non-convolutional CubeS₂
-    #  window and is not used.)
-    sig_sx2 = (xi * lx / nx) ** 2
-    sig_sy2 = (xi * ly / ny) ** 2
-    sig_sz2 = (xi * lz / nz) ** 2
-    kx2_p = (KX2 ** 2).permute(2, 1, 0)
-    ky2_p = (KY2 ** 2).permute(2, 1, 0)
-    kz2_p = (KZ2 ** 2).permute(2, 1, 0)
-    deconv = torch.exp(sig_sx2 * kx2_p + sig_sy2 * ky2_p + sig_sz2 * kz2_p)
+    # In fractional coordinates the deconvolution depends solely on the integer
+    # mode indices: D_d = exp((2π ξ m_d / n_d)²), exact for both orthorhombic
+    # and triclinic cells.
+    dx2_f = (two_pi2 * xi * MX2 / float(nx)) ** 2
+    dy2_f = (two_pi2 * xi * MY2 / float(ny)) ** 2
+    dz2_f = (two_pi2 * xi * MZ2 / float(nz)) ** 2
+    deconv = torch.exp((dx2_f + dy2_f + dz2_f).permute(2, 1, 0)).to(dtype=dtype)
     green_k = kfac_fft * deconv
     green_k[0, 0, 0] = 0.0
     green_k = green_k.masked_fill(k_sq > k_sq_max, 0.0)
@@ -1038,8 +1036,8 @@ def compute_cubes2_fft(
     rho_sq = rho_k.real**2 + rho_k.imag**2
 
     energy = 0.5 * volume_val * s2_val * (_rfft_w2 * green_k * rho_sq).sum()
-    # Self-energy (matching Ewald's -α·Σq²/√π): -Σq² · Σ_{k≠0}K/(2V)
-    energy = energy - (q * q).sum() * diag_sum_fft
+    if remove_self_interaction:
+        energy = energy - (q * q).sum() * diag_sum_fft
     energy = energy * norm_factor
 
     result: Dict[str, Optional[torch.Tensor]] = {
@@ -1108,9 +1106,11 @@ def compute_cubes2_fft(
                 qsq=qsq_val,
             )
 
-    # ── ∂E/∂q: potential at atoms via G·ρ/V → irfftn → interpolate ──
+    # ── ∂E/∂q: potential at atoms via (1/N)·G·ρ → irfftn → interpolate ──
+    # Note: rho_k already carries rho_scale = N³/V, so conv_k = (1/N³)·G·ρ
+    # already includes the 1/V factor (do NOT divide by volume_val again).
     if compute_dq:
-        phi_k = conv_k / volume_val
+        phi_k = conv_k
         phi_grid = torch.fft.irfftn(
             phi_k.to(dtype=torch.complex128), s=(nz, ny, nx),
         ).to(dtype=dtype)
@@ -1118,8 +1118,9 @@ def compute_cubes2_fft(
             r_frac, phi_grid, nx, ny, nz, xi=xi, order=order,
         )
         dq = dq * N3_val * norm_factor
-        # Self-energy gradient: ∂/∂q of -q²·diag_sum = -2q·diag_sum
-        dq = dq - 2.0 * q * diag_sum_fft * norm_factor
+        if remove_self_interaction:
+            # Self-energy gradient: ∂/∂q of -q²·diag_sum = -2q·diag_sum
+            dq = dq - 2.0 * q * diag_sum_fft * norm_factor
         result["dq"] = dq
 
     return result
