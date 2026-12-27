@@ -57,12 +57,18 @@ def test_sog_kspace_conversion_roundtrip_and_derivatives():
     (dk2,) = torch.autograd.grad(kh.sum(), k_sq)
     assert torch.allclose(k.kspace_virial(k_sq), -2.0 * dk2, atol=1e-11, rtol=1e-11)
 
-    # Check state_dict round-trip
+    # Check state_dict round-trip and trainable override
     sd = k.to_state_dict()
     k_loaded = BaseInteractionKernel.from_state_dict(sd)
     assert isinstance(k_loaded, SOGKernel)
+    assert k_loaded.trainable is True and k_loaded.amplitude.requires_grad is True
     assert torch.allclose(k_loaded.amplitude, k.amplitude, atol=1e-15)
     assert torch.allclose(k_loaded.log_width, k.log_width, atol=1e-15)
+
+    k_frozen = BaseInteractionKernel.from_state_dict(sd, trainable=False)
+    assert k_frozen.trainable is False
+    assert k_frozen.amplitude.requires_grad is False
+    assert k_frozen.log_width.requires_grad is False
 
 
 def test_les_kernel_taylor_continuity_and_derivatives():

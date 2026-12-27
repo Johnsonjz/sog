@@ -13,6 +13,10 @@ the following checks (all exercised in `test/`):
    - Non-periodic `Sog` vs CUDA `direct_sum` match to float32 precision ($< 10^{-5}$ relative).
    - Multi-channel charges and non-zero `total_charge` constraints match CPU float64 reference.
 4. **NPT CUDA Graph Replay**:
-   - Capture one CUDA graph with pinned `box`, mutate `box` by ±5% (and triclinic shear), replay, and verify energy/force/virial match eager evaluation to $< 10^{-6}$.
+   - Capture one CUDA graph with pinned `box`, mutate `box` within the same FFT
+     mesh-size bucket (anisotropic length changes and triclinic shear), replay,
+     and verify energy/force/virial match eager evaluation to $< 10^{-6}$ (larger
+     cell excursions that cross a mesh-size boundary require recapturing or
+     switching to another bucketed graph).
 5. **Export & AOTInductor parity**:
    - `make_fx` → `torch.export` → `aoti_compile_and_package` → `aoti_load_package` outputs match eager `full_lr` to $< 10^{-8}$.

@@ -177,3 +177,68 @@ def test_cuda_npt_variable_cell_cuda_graph_replay():
         )
         assert abs(e_graph - ae_e.sum().cpu().item()) / max(abs(e_graph), 1.0) < 1e-6
         assert torch.allclose(f_graph, f_e.cpu(), atol=1e-5, rtol=1e-5)
+
+
+def test_long_range_solver_default_spacing_cuda_graph_and_make_fx_no_poison():
+    """Regression tests for two issues caught during real MACE blind porting:
+    1) LongRangeSolver(settings.spacing=None).solve() must NOT do GPU->CPU .item()
+       inside CUDA Graph Capture or symbolic make_fx.
+    2) Symbolic make_fx before any eager call on a fresh kernel must NOT poison
+       kernel._sog_op_args_cache with a FakeTensor.
+    """
+    from sog.v2.export import trace_with_make_fx
+
+    # 1) Fresh kernel traced symbolically BEFORE any eager call
+    k_fresh = make_kernel(6.0, n_gaussian=5).cuda()
+    q, pos, box = make_system(n=32, L=13.0, seed=21, channels=1, neutral=True)
+    pos_d = pos.cuda().contiguous()
+    q_d = q.cuda().to(torch.float32).contiguous()
+    mask_d = torch.ones(32, dtype=torch.bool, device="cuda")
+    n_node_d = torch.tensor([32], dtype=torch.int64, device="cuda")
+    qtot_d = torch.zeros(1, dtype=torch.float64, device="cuda")
+    box_pinned = box.clone().pin_memory()
+
+    # Symbolic make_fx on raw kspace_op.latent_charge_sum with spacing=None before eager
+    traced = trace_with_make_fx(
+        lambda r, c, m, nf, qt, b: kspace_op.latent_charge_sum(
+            r, c, m, nf, qt, k_fresh, channel=0, box=b, order=6,
+            spacing=None, mesh_backend="midtown",
+        ),
+        (pos_d, q_d, mask_d, n_node_d, qtot_d, box_pinned),
+        tracing_mode="symbolic",
+    )
+
+    # Subsequent eager call on the same kernel must NOT see a poisoned FakeTensor cache
+    eager_out = kspace_op.latent_charge_sum(
+        pos_d, q_d, mask_d, n_node_d, qtot_d, k_fresh,
+        channel=0, box=box_pinned, order=6, spacing=None, mesh_backend="midtown",
+    )
+    with torch.no_grad():
+        traced_out = traced(pos_d, q_d, mask_d, n_node_d, qtot_d, box_pinned)
+    assert torch.allclose(traced_out[0], eager_out[0], atol=1e-12)
+
+    # 2) LongRangeSolver with settings.spacing=None inside CUDA Graph Capture
+    k_graph = make_kernel(6.0, n_gaussian=5).cuda()
+    solver = LongRangeSolver(
+        k_graph,
+        settings=SolverSettings(mesh_backend="midtown", order=6, spacing=None, channel=0),
+        backend="op",
+    )
+    # Warmup eager once
+    torch.cuda.synchronize()
+    _ = solver.solve(pos_d, q_d, box=box_pinned, node_mask=mask_d, n_node_per_frame=n_node_d, total_charge=qtot_d)
+    torch.cuda.synchronize()
+
+    # Capture LongRangeSolver.solve() directly (no host .item() sync!)
+    stream = torch.cuda.Stream()
+    cg = torch.cuda.CUDAGraph()
+    with torch.cuda.stream(stream):
+        with torch.cuda.graph(cg, stream=stream):
+            sol_g = solver.solve(
+                pos_d, q_d, box=box_pinned, node_mask=mask_d,
+                n_node_per_frame=n_node_d, total_charge=qtot_d,
+            )
+    stream.synchronize()
+    cg.replay()
+    torch.cuda.synchronize()
+    assert torch.isfinite(sol_g.energy()).all()

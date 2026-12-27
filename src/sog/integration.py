@@ -63,10 +63,15 @@ class ChargeConstraint:
     neutral: bool = True
 
 
-def validate_batch(batch: Optional[torch.Tensor], n_atoms: int) -> torch.Tensor:
+def validate_batch(
+    batch: Optional[torch.Tensor],
+    n_atoms: int,
+    *,
+    device: Optional[torch.device] = None,
+) -> torch.Tensor:
     """Validate canonical contiguous batch layout ``0..nf-1``."""
     if batch is None:
-        return torch.zeros(n_atoms, dtype=torch.int64)
+        return torch.zeros(n_atoms, dtype=torch.int64, device=device)
     if batch.dim() != 1 or batch.numel() != n_atoms:
         raise ValueError(f"`batch` must be 1-D of length {n_atoms}, got {tuple(batch.shape)}")
     if batch.dtype not in (torch.int32, torch.int64):
@@ -153,7 +158,7 @@ def lr_energy(
 ) -> torch.Tensor:
     """Validated training helper: returns attached ``E_lr`` ``(nf,)`` for host autograd."""
     if validate:
-        batch = validate_batch(batch, positions.shape[0])
+        batch = validate_batch(batch, positions.shape[0], device=positions.device)
         latent_charges = validate_charges(
             latent_charges,
             positions.shape[0],

@@ -37,7 +37,10 @@ sogkspace::latent_charge_sum(
 - **100% CUDA Graph Replay under variable-cell NPT**: pass a **pinned CPU**
   `box` tensor (`box.pin_memory()`). After one eager warmup call, mutating
   `box` in place between replays recomputes the green table and geometry on
-  device without host sync or graph recapture.
+  device without host sync or graph recapture — provided the mutated cell stays
+  within the same FFT mesh-size bucket (`ceil(L / spacing)` rounded up to the
+  backend's smooth size). Crossing a mesh-size boundary requires recapturing or
+  switching to another bucketed graph.
 - **Multi-rank MPI + NCCL z-slab**: pass `&MPI_Comm` in `communicator` and set
   `SOG_MIDTOWN_SLAB=1` (and optionally `SOG_SLAB_IK=1`).
 
@@ -45,22 +48,44 @@ sogkspace::latent_charge_sum(
 
 Inside your traced `full_lr(...)` method:
 
-1. Compute short-range energy `e_sr` and raw charges `q_raw` from your backbone.
+1. Compute short-range energy `e_sr` and raw charges `q_raw` from your backbone
+   as functions of the periodic edge vectors `edge_vec = r[dst] - r[src] + shifts`.
 2. Call `sol = solver.solve(coord, q_raw.detach(), box=box, node_mask=owned_mask, ...)`.
+   (When loading a trained kernel for deployment, freeze it via
+   `SOGKernel.from_state_dict(sd, trainable=False)`.)
 3. Form the fused scalar seed:
    ```python
    seed = solver.fused_seed(sol, q_raw)   # == (sol.charge_gradient.detach() * q_raw).sum()
    ```
    `charge_gradient` **already includes the exact Jacobian of the total-charge
    constraint** and zeroes ghost rows. Never multiply `seed` by `0.5`.
-4. Differentiate `e_sr + seed` once with respect to positions/edges to obtain
-   `f_sr + f_resp` and their virial contribution; add `sol.force` and `sol.virial`.
+4. **Periodic forces & virial via `edge_vec` (critical for real periodic MLIPs):**
+   Differentiate `e_sr + seed` once with respect to `edge_vec` to obtain
+   `g_edge = d(e_sr + seed)/d(edge_vec)`:
+   - Scatter forces onto atoms: `f_sr_resp[src] += g_edge`, `f_sr_resp[dst] -= g_edge`
+     (sign matches `edge_vec = r[dst] - r[src] + shifts`; flip if `r[src] - r[dst]`).
+   - Exact periodic SR + charge-response virial:
+     `w_sr_resp = -(g_edge.transpose(0, 1) @ edge_vec)` (using `f_resp.T @ coord`
+     drops periodic image shifts and is **wrong** on periodic cells!).
+   - Total force and virial:
+     `force = f_sr_resp + sol.force`, `virial = w_sr_resp + vir9_to_3x3(sol.virial[0])`.
 5. Report total energy `e_sr + sol.energy()`.
 
-## Exporting `.pt2` artifacts
+## Exporting `.pt2` artifacts (including `e3nn` / MACE notes)
 
 Use `sog.v2.export`:
 `trace_with_make_fx` → `export_program` → `compile_artifact` →
 `build_metadata` / `install_artifacts`.
+
+When exporting `e3nn`-based MLIPs (e.g., MACE):
+- Disable `e3nn` TorchScript FX codegen before constructing the deployment copy,
+  call `load_state_dict(..., strict=True)` **before** calling `simplify()`
+  (which drops unused zeroed weight buffers).
+- Replace `@torch.jit.script`-decorated `e3nn.o3.SphericalHarmonics` with a
+  pure-PyTorch polynomial spherical-harmonics module before CUDA `make_fx`
+  tracing (TorchScript's interpreter fails on `FakeTensor.data_ptr()` on CUDA).
+- Never name a `torch.export.Dim` `"N"` (SymPy reserves `N` as a function name,
+  breaking derived shapes like `N + 1`); use `"n_atoms"` and `"n_edges"`.
+
 See [`../example/mace/mace_sog_deployment.py`](../example/mace/mace_sog_deployment.py)
 for a complete runnable script.

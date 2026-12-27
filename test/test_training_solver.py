@@ -165,3 +165,16 @@ def test_les_kernel_training_realspace_and_periodic():
     assert abs(e_real.item() - e_per.item()) / abs(e_real.item()) < 1e-2
     e_real.backward()
     assert k.log_alpha.grad is not None
+
+
+def test_validate_batch_none_respects_device():
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA not available")
+    b = validate_batch(None, 8, device=torch.device("cuda"))
+    assert b.is_cuda and b.shape == (8,)
+
+    sog = build_sog(r_cut=6.0, n_channels=1, trainable_kernel=False).cuda()
+    r = torch.rand(8, 3, dtype=torch.float64, device="cuda") * 10.0
+    q = torch.randn(8, 1, dtype=torch.float64, device="cuda")
+    e = lr_energy(sog, positions=r, cell=None, latent_charges=q, batch=None)
+    assert e.is_cuda and e.shape == (1,) and torch.isfinite(e).all()

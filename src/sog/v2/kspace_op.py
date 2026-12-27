@@ -509,15 +509,67 @@ def ensure_registered() -> None:
 # ── high-level typed wrapper ─────────────────────────────────────────────
 
 
+def _is_fake_tensor(t: torch.Tensor) -> bool:
+    """True if ``t`` is a FakeTensor / ProxyTensor (must never be stored in eager caches)."""
+    try:
+        from torch._subclasses.fake_tensor import is_fake
+
+        if is_fake(t):
+            return True
+    except Exception:
+        pass
+    return isinstance(t, torch.fx.Proxy)
+
+
 def _cached_operator_args(kernel: BaseInteractionKernel) -> tuple[int, torch.Tensor]:
     stamp = kernel.version_stamp()
     cached = getattr(kernel, "_sog_op_args_cache", None)
-    if cached is not None and cached[0] == stamp:
+    if stamp and cached is not None and cached[0] == stamp:
         return cached[1], cached[2]
     code, coef = kernel.operator_arguments()
-    kernel._sog_op_args_cache = (stamp, code, coef)
-    kernel._sog_op_coef_dev_cache = None
+    if stamp and not _is_fake_tensor(coef):
+        kernel._sog_op_args_cache = (stamp, code, coef)
+        kernel._sog_op_coef_dev_cache = None
     return code, coef
+
+
+def _cached_spacing(
+    kernel: BaseInteractionKernel,
+    mesh_backend: str,
+    eff_order: int,
+    accuracy: float,
+    force_mode: str,
+    accuracy_metric: str,
+    kspace_tolerance: float = 1e-8,
+) -> float:
+    stamp = kernel.version_stamp()
+    key = (
+        stamp,
+        str(mesh_backend),
+        int(eff_order),
+        float(accuracy),
+        str(force_mode),
+        str(accuracy_metric),
+        float(kspace_tolerance),
+    )
+    cache_map = getattr(kernel, "_sog_spacing_cache", None)
+    if stamp and isinstance(cache_map, dict) and key in cache_map:
+        return cache_map[key]
+    val = grid_rule.spacing(
+        mesh_backend,
+        eff_order,
+        kernel.sigma_min(),
+        kernel.kspace_cutoff(kspace_tolerance),
+        accuracy=accuracy,
+        force_mode=force_mode,
+        metric=accuracy_metric,
+    )
+    if stamp:
+        if not isinstance(cache_map, dict) or len(cache_map) >= 32:
+            cache_map = {}
+            kernel._sog_spacing_cache = cache_map
+        cache_map[key] = float(val)
+    return float(val)
 
 
 def latent_charge_sum(
@@ -590,14 +642,13 @@ def latent_charge_sum(
     eff_order = grid_rule.effective_order(mesh_backend, order)
     if spacing is None:
         if box is not None:
-            spacing_val = grid_rule.spacing(
+            spacing_val = _cached_spacing(
+                kernel,
                 mesh_backend,
                 eff_order,
-                kernel.sigma_min(),
-                kernel.kspace_cutoff(),
-                accuracy=accuracy,
-                force_mode=force_mode,
-                metric=accuracy_metric,
+                accuracy,
+                force_mode,
+                accuracy_metric,
             )
         else:
             spacing_val = 1.0
@@ -619,12 +670,19 @@ def latent_charge_sum(
         if backend_code != 0 and box is not None:
             coef_arg = coef_cpu
         else:
+            stamp = kernel.version_stamp()
             dev_cache = getattr(kernel, "_sog_op_coef_dev_cache", None)
-            if dev_cache is not None and dev_cache[0] == coord_64.device:
-                coef_arg = dev_cache[1]
+            if (
+                stamp
+                and dev_cache is not None
+                and dev_cache[0] == stamp
+                and dev_cache[1] == coord_64.device
+            ):
+                coef_arg = dev_cache[2]
             else:
                 coef_arg = coef_cpu.to(coord_64.device)
-                kernel._sog_op_coef_dev_cache = (coord_64.device, coef_arg)
+                if stamp and not _is_fake_tensor(coef_arg):
+                    kernel._sog_op_coef_dev_cache = (stamp, coord_64.device, coef_arg)
         return torch.ops.sogkspace.latent_charge_sum(
             coord_64,
             charge_32,

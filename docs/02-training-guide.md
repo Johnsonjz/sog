@@ -40,3 +40,11 @@ To add a SOG long-range head to any PyTorch MLIP during training:
 - **Non-zero total charge**: Pass `total_charge` tensor of shape `(nf,)` to
   `lr_energy` / `Sog.forward`; the constrained channel is shifted uniformly per
   frame so $\sum_{i\in f} q_i^c = Q_f$.
+- **Strain virials in MACE-style graphs (`get_symmetric_displacement`)**:
+  When the host MLIP computes virial/stress by differentiating with respect to
+  a symmetric displacement `sym_disp`, pass **both** the strained `positions`
+  (`r + r @ sym_disp`) and the strained `cell` (`h + h @ sym_disp`) into
+  `lr_energy` / `Sog.forward`. Note that MACE stores `data["cell"]` with shape
+  `(nf * 3, 3)` whereas `sog` expects `(nf, 3, 3)` (zero-mask rows of frames
+  where `~pbc.any(dim=-1)` so non-periodic frames inside a mixed batch route to
+  the real-space solver).

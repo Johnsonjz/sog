@@ -71,12 +71,29 @@ class LongRangeSolver:
         self.backend = backend
         self._ref = reference
         self._nk = int(nk)
+        self._spacing_cache: Optional[tuple[tuple[int, ...], float]] = None
+        # Pre-warm spacing & operator coefficients outside FakeTensor / CUDA
+        # graph capture so subsequent solve() calls perform zero host syncs.
+        if self.kernel.version_stamp():
+            try:
+                self.mesh_spacing()
+                kspace_op._cached_operator_args(self.kernel)
+            except Exception:
+                pass
 
     def mesh_spacing(self) -> float:
-        """Resolved mesh spacing (Å) from :mod:`sog.v2.grid_rule`."""
+        """Resolved mesh spacing (Å) from :mod:`sog.v2.grid_rule`.
+
+        Cached by ``kernel.version_stamp()`` so repeated calls inside CUDA
+        graph capture or symbolic ``make_fx`` never trigger a GPU->CPU
+        ``.item()`` sync.
+        """
         if self.settings.spacing is not None:
             return float(self.settings.spacing)
-        return grid_rule.spacing(
+        stamp = self.kernel.version_stamp()
+        if stamp and self._spacing_cache is not None and self._spacing_cache[0] == stamp:
+            return self._spacing_cache[1]
+        val = grid_rule.spacing(
             self.settings.mesh_backend,
             self.settings.order,
             self.kernel.sigma_min(),
@@ -85,6 +102,9 @@ class LongRangeSolver:
             force_mode=self.settings.force_mode,
             metric=self.settings.accuracy_metric,
         )
+        if stamp:
+            self._spacing_cache = (stamp, float(val))
+        return float(val)
 
     def _use_op(self, coord: torch.Tensor) -> bool:
         if self.backend == "reference":
@@ -210,7 +230,18 @@ class LongRangeSolver:
         total_charge: Optional[torch.Tensor] = None,
         e_sr: Optional[torch.Tensor] = None,
     ) -> dict:
-        """Eager autograd composition returning total LR (or SR+LR) energy, force, virial."""
+        """Eager autograd composition returning total LR (or SR+LR) energy, force, virial.
+
+        .. note::
+            The response virial here uses ``f_resp.T @ coord``, which is exact
+            only when ``q_raw`` has no periodic edge-shift dependence
+            (non-periodic molecules or coordinate-direct test models).  For real
+            periodic MLIPs whose features depend on shifted neighbor vectors
+            ``edge_vec = r[dst] - r[src] + shifts``, differentiate
+            ``e_sr + fused_seed(sol, q_raw)`` with respect to ``edge_vec`` and
+            form ``W_sr_resp = -(g_edge.T @ edge_vec)`` instead; see
+            ``docs/03-op-and-deployment.md``.
+        """
         sol = self.solve(
             coord,
             q_raw.detach(),

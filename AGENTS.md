@@ -38,10 +38,28 @@ MLIP framework (MACE, NequIP, SevenNet, DPA, etc.).
 5. **Grid spacing has one source of truth: `sog.v2.grid_rule.spacing()`.**
    Never duplicate error-law constants in C++. `metric="energy"` (default)
    gives one grid shared by `ad` and `ik`; pass `metric="force"` when a
-   force-relative bound is required.
-6. **NPT CUDA Graph Replay requires a pinned CPU `box` tensor**
+   force-relative bound is required. `LongRangeSolver` caches resolved spacing
+   by kernel version so CUDA Graph capture and symbolic `make_fx` do not sync.
+6. **Periodic 1F+1B virial MUST differentiate w.r.t. `edge_vec`, NOT `f_resp.T @ coord`.**
+   In any real periodic MLIP with shifted neighbor edges (`edge_vec = r[dst] - r[src] + shifts`),
+   `f_resp.T @ coord` drops the periodic shift contribution and fails strain FD.
+   Differentiate `e_sr + LongRangeSolver.fused_seed(sol, q_raw)` once w.r.t. `edge_vec`
+   to get `g_edge`, scatter `±g_edge` to atoms for `f_sr + f_resp`, and form
+   `virial = -(g_edge.T @ edge_vec) + vir9_to_3x3(sol.virial[0])`.
+7. **NPT CUDA Graph Replay requires a pinned CPU `box` tensor**
    (`box.pin_memory()`, shape `(F, 9)`, float64) and one eager warmup call per
-   mesh size before capture.
-7. **Branch policy:** `main` / `2.0.0` carries only the clean 2.0 codebase.
+   mesh size before capture. Replay without recapture holds as long as the cell
+   stays inside the same FFT mesh-size bucket (`ceil(L / spacing)` rounded to
+   the backend's smooth grid size); crossing a bucket requires recapture or
+   bucketed graphs.
+8. **`e3nn` / MACE `torch.export` & AOTI traps:**
+   - Rebuild with `disable_e3nn_codegen()`, call `load_state_dict(..., strict=True)`
+     **before** `simplify()` (which drops unused zeroed buffers).
+   - `e3nn.o3.SphericalHarmonics` uses `@torch.jit.script`, which crashes under
+     CUDA `make_fx` (`FakeTensor.data_ptr`); swap in a pure-PyTorch polynomial
+     spherical-harmonics module before tracing on CUDA.
+   - Never name a `torch.export.Dim` `"N"` (collides with `sympy.N` when deriving
+     expressions like `N + 1`); use `"n_atoms"` / `"n_edges"`.
+9. **Branch policy:** `main` / `2.0.0` carries only the clean 2.0 codebase.
    Legacy 1.x k-space APIs and Mode A LAMMPS `kspace_style sog` + `fix sog/response`
    live on branch `1.0.0`.

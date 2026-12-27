@@ -148,23 +148,33 @@ class BaseInteractionKernel(nn.Module):
         raise NotImplementedError
 
     def version_stamp(self) -> Tuple[int, ...]:
-        """Cheap version stamp for caching converted operator coefficients."""
+        """Cheap version stamp for caching converted operator coefficients.
+
+        Returns an empty tuple if any parameter is a FakeTensor/Proxy so
+        symbolic tracing never calls ``data_ptr()`` or poisons eager caches.
+        """
         stamp: list[int] = []
         for p in self.parameters():
+            try:
+                ptr = int(p.data_ptr())
+            except RuntimeError:
+                return ()
             stamp.append(int(getattr(p, "_version", -1)))
-            stamp.append(int(p.data_ptr()))
+            stamp.append(ptr)
         return tuple(stamp)
 
     def to_state_dict(self) -> dict[str, Any]:
         raise NotImplementedError
 
     @classmethod
-    def from_state_dict(cls, data: Mapping[str, Any]) -> "BaseInteractionKernel":
+    def from_state_dict(
+        cls, data: Mapping[str, Any], *, trainable: bool | None = None
+    ) -> "BaseInteractionKernel":
         kind = str(data.get("type", "")).lower()
         if kind == "sog":
-            return SOGKernel.from_state_dict(data)
+            return SOGKernel.from_state_dict(data, trainable=trainable)
         if kind == "les":
-            return LESKernel.from_state_dict(data)
+            return LESKernel.from_state_dict(data, trainable=trainable)
         raise ValueError(f"unknown interaction kernel type {kind!r}")
 
 
@@ -356,7 +366,8 @@ class SOGKernel(BaseInteractionKernel):
         return math.sqrt(2.0 * math.log(1.0 / float(tolerance))) / self.sigma_min()
 
     def sigma_min(self) -> float:
-        return float(torch.exp(self.log_width.detach().to(torch.float64).min()).item())
+        with torch.utils._mode_utils.no_dispatch():
+            return float(torch.exp(self.log_width.detach().to(torch.float64).min()).item())
 
     def operator_arguments(self) -> Tuple[int, torch.Tensor]:
         """Return ``(1, cat([amplitude, rate]))`` in float64 on CPU.
@@ -380,13 +391,16 @@ class SOGKernel(BaseInteractionKernel):
         }
 
     @classmethod
-    def from_state_dict(cls, data: Mapping[str, Any]) -> "SOGKernel":
+    def from_state_dict(
+        cls, data: Mapping[str, Any], *, trainable: bool | None = None
+    ) -> "SOGKernel":
         amp = torch.as_tensor(data["amplitude"], dtype=torch.float64).reshape(-1)
         lw = torch.as_tensor(data["log_width"], dtype=torch.float64).reshape(-1)
+        is_trainable = bool(data.get("trainable", True)) if trainable is None else bool(trainable)
         obj = cls(
             amplitude=amp,
             width=torch.exp(lw),
-            trainable=bool(data.get("trainable", True)),
+            trainable=is_trainable,
             dtype=amp.dtype,
         )
         with torch.no_grad():
@@ -475,11 +489,13 @@ class LESKernel(BaseInteractionKernel):
         return (2.0 / math.sqrt(math.pi)) * alpha
 
     def kspace_cutoff(self, tolerance: float = 1e-8) -> float:
-        alpha = float(torch.exp(self.log_alpha.detach().to(torch.float64)).item())
+        with torch.utils._mode_utils.no_dispatch():
+            alpha = float(torch.exp(self.log_alpha.detach().to(torch.float64)).item())
         return 2.0 * alpha * math.sqrt(math.log(1.0 / float(tolerance)))
 
     def sigma_min(self) -> float:
-        alpha = float(torch.exp(self.log_alpha.detach().to(torch.float64)).item())
+        with torch.utils._mode_utils.no_dispatch():
+            alpha = float(torch.exp(self.log_alpha.detach().to(torch.float64)).item())
         return 1.0 / (alpha * math.sqrt(2.0))
 
     def operator_arguments(self) -> Tuple[int, torch.Tensor]:
@@ -496,11 +512,14 @@ class LESKernel(BaseInteractionKernel):
         }
 
     @classmethod
-    def from_state_dict(cls, data: Mapping[str, Any]) -> "LESKernel":
+    def from_state_dict(
+        cls, data: Mapping[str, Any], *, trainable: bool | None = None
+    ) -> "LESKernel":
         la = torch.as_tensor(data["log_alpha"], dtype=torch.float64).reshape(())
+        is_trainable = bool(data.get("trainable", True)) if trainable is None else bool(trainable)
         obj = cls(
             alpha=float(torch.exp(la).item()),
-            trainable=bool(data.get("trainable", True)),
+            trainable=is_trainable,
             dtype=la.dtype,
         )
         with torch.no_grad():
