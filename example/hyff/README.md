@@ -16,13 +16,15 @@ the final scalar node features `(LayerNorm(scalar), chem, alloc)`:
 from sog import ChargeConstraint, build_sog, lr_energy
 
 class SOGLongRange(nn.Module):
-    def __init__(self, hidden, chem_dim, *, r_cut, n_channels=1, ...):
+    def __init__(self, hidden, chem_dim, *, r_cut, n_channels=1, charge_hidden=(64, 64), ...):
         super().__init__()
         self.norm = nn.LayerNorm(hidden)  # promoted to HyFF FP64 LayerNorm automatically
         self.charge_mlp = nn.Sequential(
-            nn.Linear(hidden + chem_dim + 2, hidden),
+            nn.Linear(hidden + chem_dim + 2, charge_hidden[0]),
             nn.SiLU(),
-            nn.Linear(hidden, n_channels),
+            nn.Linear(charge_hidden[0], charge_hidden[1]),
+            nn.SiLU(),
+            nn.Linear(charge_hidden[1], n_channels),
         )
         nn.init.normal_(self.charge_mlp[-1].weight, std=0.02)
         nn.init.zeros_(self.charge_mlp[-1].bias)
@@ -127,7 +129,17 @@ from SCAN0 DFT, 200 train / 40 valid frames, 15 epochs `hyff.finetune`,
 
 ## 4. Run the self-contained reference script
 
+Full production integration lives in [`Johnsonjz/hyff-sog`](https://github.com/Johnsonjz/hyff-sog).
+
 ```bash
 python example/hyff/hyff_sog_deployment.py
 python example/hyff/hyff_sog_deployment.py --compile
 ```
+
+## References
+
+- Y. Ji, J. Liang, and Z. Xu, *"Machine-learning interatomic potentials for long-range systems"*, Phys. Rev. Lett. **135**, 178001 (2025). doi:[10.1103/ssp9-7s81](https://doi.org/10.1103/ssp9-7s81)
+- Y. Ji, J. Liang, and Z. Xu, *"Accurate learning of long-range interatomic potentials by coupling Cartesian atomic cluster expansion and sum-of-Gaussians neural networks"*, J. Chem. Phys. **164**, 024109 (2026). doi:[10.1063/5.0303312](https://doi.org/10.1063/5.0303312)
+- Hyra Team, *"HyFF: Atomic Foundation Models on the Speed–Accuracy Frontier"*, Technical Report (2026), [`Tencent-Hunyuan/Hyra-results`](https://github.com/Tencent-Hunyuan/Hyra-results/tree/main/AI4Science/hyff).
+- C. Predescu, M. Bergdorf, and D. E. Shaw, *"Midtown splines: An optimal charge assignment for electrostatics calculations"*, J. Chem. Phys. **153**, 224117 (2020). doi:[10.1063/5.0021496](https://doi.org/10.1063/5.0021496)
+- A. P. Thompson *et al.*, *"LAMMPS — a flexible simulation tool for particle-based materials modeling at the atomic, meso, and continuum scales"*, Comput. Phys. Commun. **271**, 108171 (2022). doi:[10.1016/j.cpc.2021.108171](https://doi.org/10.1016/j.cpc.2021.108171)

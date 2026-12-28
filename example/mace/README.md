@@ -48,3 +48,20 @@ Run the self-contained reference script:
 python example/mace/mace_sog_deployment.py
 python example/mace/mace_sog_deployment.py --compile
 ```
+
+## Weight sharing with Symmetrix-XL-SOG
+
+Full production integration lives in [`Johnsonjz/mace-sog`](https://github.com/Johnsonjz/mace-sog)
+and [`Johnsonjz/symmetrix-xl-sog`](https://github.com/Johnsonjz/symmetrix-xl-sog).
+Because Symmetrix-XL accelerates standard two-layer MH-0 MACE checkpoints directly,
+our benchmark trains a **single** converged `MACE-OMAT-0-medium + SOG 2.0` model
+per dataset (using MACE's native `LinearReadoutBlock` + `NonLinearReadoutBlock(64x0e)`
+latent-charge readout) and shares the identical weights across both `mace-sog`
+(PyTorch / CUDA Graph / AOTI) and `symmetrix-xl-sog` (Kokkos CUDA SM90 / LAMMPS).
+
+## References
+
+- Y. Ji, J. Liang, and Z. Xu, *"Machine-learning interatomic potentials for long-range systems"*, Phys. Rev. Lett. **135**, 178001 (2025). doi:[10.1103/ssp9-7s81](https://doi.org/10.1103/ssp9-7s81)
+- Y. Ji, J. Liang, and Z. Xu, *"Accurate learning of long-range interatomic potentials by coupling Cartesian atomic cluster expansion and sum-of-Gaussians neural networks"*, J. Chem. Phys. **164**, 024109 (2026). doi:[10.1063/5.0303312](https://doi.org/10.1063/5.0303312)
+- I. Batatia, D. P. Kovács, G. N. C. Simm, C. Ortner, and G. Csányi, *"MACE: Higher order equivariant message passing neural networks for fast and accurate force fields"*, Adv. Neural Inf. Process. Syst. **35**, 11423–11436 (2022).
+- B. Cheng, *"Latent Ewald summation for machine learning of long-range interactions"*, npj Comput. Mater. **11**, 80 (2025). doi:[10.1038/s41524-025-01577-7](https://doi.org/10.1038/s41524-025-01577-7)

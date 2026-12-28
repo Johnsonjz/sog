@@ -76,7 +76,19 @@ overlayfs) + `sogkspace::latent_charge_sum` (`midtown` order 6 `ad`):
 
 ## Run the self-contained reference script
 
+Full production integration lives in [`Johnsonjz/symmetrix-xl-sog`](https://github.com/Johnsonjz/symmetrix-xl-sog)
+(sharing converged `MACE-OMAT-0-medium + SOG 2.0` weights with [`Johnsonjz/mace-sog`](https://github.com/Johnsonjz/mace-sog)).
+
 ```bash
 python example/symmetrix_xl/symmetrix_sog_deployment.py
 python example/symmetrix_xl/symmetrix_sog_deployment.py --compile
 ```
+
+## References
+
+- Y. Ji, J. Liang, and Z. Xu, *"Machine-learning interatomic potentials for long-range systems"*, Phys. Rev. Lett. **135**, 178001 (2025). doi:[10.1103/ssp9-7s81](https://doi.org/10.1103/ssp9-7s81)
+- Y. Ji, J. Liang, and Z. Xu, *"Accurate learning of long-range interatomic potentials by coupling Cartesian atomic cluster expansion and sum-of-Gaussians neural networks"*, J. Chem. Phys. **164**, 024109 (2026). doi:[10.1063/5.0303312](https://doi.org/10.1063/5.0303312)
+- I. Batatia, D. P. Kovács, G. N. C. Simm, C. Ortner, and G. Csányi, *"MACE: Higher order equivariant message passing neural networks for fast and accurate force fields"*, Adv. Neural Inf. Process. Syst. **35**, 11423–11436 (2022).
+- L. Fu, Z. Feng, Y. Li, H. Du, X. He, J. Wu, K. Bao, Y. Zhang, Z. Deng, Z. Lu, and B. Zhu, *"Train for Accuracy, Execute at Scale: Architecture-Preserving Inference for Equivariant Atomistic Foundation Models"*, arXiv:[2610.01036](https://arxiv.org/abs/2610.01036) (2026), [`bonan-group/symmetrix-xl`](https://github.com/bonan-group/symmetrix-xl).
+- C. R. Trott *et al.*, *"Kokkos 3: Programming model extensions for the exascale era"*, IEEE Trans. Parallel Distrib. Syst. **33**, 805–817 (2022).
+- A. P. Thompson *et al.*, *"LAMMPS — a flexible simulation tool for particle-based materials modeling at the atomic, meso, and continuum scales"*, Comput. Phys. Commun. **271**, 108171 (2022). doi:[10.1016/j.cpc.2021.108171](https://doi.org/10.1016/j.cpc.2021.108171)

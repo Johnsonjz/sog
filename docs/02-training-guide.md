@@ -15,6 +15,18 @@ To add a SOG long-range head to any PyTorch MLIP during training:
    ```
 2. **Predict latent charges** `q` with shape `(N, C)` from your model's per-atom
    invariant features (keep `q` attached to the autograd graph — never `.detach()`).
+   - **Recommended `charge_net` default**: `sog.Sog(use_atomwise=True)` and
+     `sog.AtomwiseChargeProvider` default to `n_hidden=[64, 64]` (SiLU MLP),
+     which is configurable rather than hardcoded.
+   - **Per-architecture guidance**:
+     - Strictly local / compact descriptors (e.g. **DPA-4C**, **HyFF `mat-flash`**):
+       `[64, 64]` provides strong multi-element charge-transfer capacity with
+       negligible parameter/latency overhead (<10k–30k parameters).
+     - Equivariant message-passing backbones targeting native C++ exporters
+       (e.g. **MACE** / **Symmetrix-XL**): mirroring MACE's native two-stage
+       readout (`LinearReadoutBlock` + `NonLinearReadoutBlock(64x0e)`) preserves
+       zero-change compatibility with Symmetrix-XL format-4 JSON export while
+       matching the 64-channel hidden width.
 3. **Add `E_lr` to your short-range energy**:
    ```python
    e_lr = lr_energy(self.sog, positions=r, cell=cell, latent_charges=q, batch=batch)

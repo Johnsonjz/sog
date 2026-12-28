@@ -45,7 +45,7 @@ class AtomwiseChargeProvider(nn.Module):
         self.net = Atomwise(
             n_in=n_in,
             n_out=n_out,
-            n_hidden=n_hidden if n_hidden is not None else [32, 16],
+            n_hidden=n_hidden if n_hidden is not None else [64, 64],
             n_layers=n_layers,
             add_linear_nn=add_linear_nn,
             output_scaling_factor=output_scaling_factor,

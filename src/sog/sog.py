@@ -92,7 +92,7 @@ class Sog(nn.Module):
                 n_in=n_in,
                 n_out=n_out,
                 n_layers=n_layers,
-                n_hidden=n_hidden if n_hidden is not None else [32, 16],
+                n_hidden=n_hidden if n_hidden is not None else [64, 64],
                 add_linear_nn=add_linear_nn,
                 output_scaling_factor=output_scaling_factor,
             )
