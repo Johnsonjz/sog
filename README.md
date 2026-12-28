@@ -75,8 +75,8 @@ SOG 2.0 touches **three coupling points**:
 | 3 | Conservative force & virial | Training: autograd on `E_sr + E_lr`<br>Deploy: `LongRangeSolver.fused_seed(sol, q_raw)` | SOG → framework |
 
 See [`AGENTS.md`](AGENTS.md), [`docs/`](docs/README.md), and the runnable
-migration walkthroughs in [`example/mace/`](example/mace/) and
-[`example/hyff/`](example/hyff/).
+migration walkthroughs in [`example/mace/`](example/mace/),
+[`example/hyff/`](example/hyff/), and [`example/symmetrix_xl/`](example/symmetrix_xl/).
 
 ## Build the CUDA custom op (`libsog_kspace_op.so`)
 
@@ -115,6 +115,7 @@ scripts/               sync_from_deepmd_sog.sh
 docs/                  01–05 concise 2.0 specifications
 example/mace/          Runnable MACE -> sog.v2 deployment walkthrough
 example/hyff/          Runnable HyFF -> sog.v2 training/deployment/LAMMPS walkthrough
+example/symmetrix_xl/  Runnable Symmetrix-XL (MACE Kokkos) -> sog.v2 walkthrough
 test/                  Full pytest suite (CPU + CUDA op + NPT CUDA Graph + AOTI)
 ```
 

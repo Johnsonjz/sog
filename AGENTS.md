@@ -13,6 +13,7 @@ MLIP framework (MACE, NequIP, SevenNet, DPA, etc.).
 | Numerical acceptance criteria | [`docs/04-validation.md`](docs/04-validation.md) |
 | Runnable MACE migration | [`example/mace/`](example/mace/) |
 | Runnable HyFF migration (training + CUDA Graph + LAMMPS) | [`example/hyff/`](example/hyff/) |
+| Runnable Symmetrix-XL migration (Kokkos CUDA + LAMMPS) | [`example/symmetrix_xl/`](example/symmetrix_xl/) |
 
 ## Must know (easily missed)
 
