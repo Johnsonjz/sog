@@ -12,6 +12,7 @@ MLIP framework (MACE, NequIP, SevenNet, DPA, etc.).
 | In-graph CUDA op (`sogkspace::latent_charge_sum`) & AOTI export | [`docs/03-op-and-deployment.md`](docs/03-op-and-deployment.md) |
 | Numerical acceptance criteria | [`docs/04-validation.md`](docs/04-validation.md) |
 | Runnable MACE migration | [`example/mace/`](example/mace/) |
+| Runnable HyFF migration (training + CUDA Graph + LAMMPS) | [`example/hyff/`](example/hyff/) |
 
 ## Must know (easily missed)
 
